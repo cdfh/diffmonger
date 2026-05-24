@@ -9,10 +9,10 @@ namespace diffmonger::trust {
 std::optional<RepositoryStructure::Breadcrumb> maybeUpdateBreadcrumb(
     RepositoryStructure const &repositoryStructure,
     RepositoryStructure::Breadcrumb const &breadcrumb,
-    BackendDriver::SnapshotId::Encoded const &candidate,
-    BackendDriver::SnapshotId::timestamp_t::duration
+    RepositoryStructure::NodeEntry const &candidate,
+    RepositoryStructure::timestamp_t::duration
     const min_time_between_snapshots,
-    BackendDriver::SnapshotId::timestamp_t::clock::time_point const &now)
+    RepositoryStructure::timestamp_t::clock::time_point const &now)
 {
     if (breadcrumb.untrusted_begin == Node::initial_value())
         // The given candidate is the initial node; always trust it.
@@ -20,7 +20,7 @@ std::optional<RepositoryStructure::Breadcrumb> maybeUpdateBreadcrumb(
                  { .untrusted_begin = breadcrumb.untrusted_begin.next(),
                    .last_trusted_node_authorised_at = now } };
 
-    if (candidate.node != breadcrumb.untrusted_begin)
+    if (candidate.getNode() != breadcrumb.untrusted_begin)
         throw std::invalid_argument("is_trusted: invalid candidate");
 
     auto const cursnapshot = repositoryStructure.getEncodedSnapshotId(
@@ -55,7 +55,7 @@ std::optional<RepositoryStructure::Breadcrumb> maybeUpdateBreadcrumb(
     // (N + N^2)/min_duration nodes. This is still greater than the N^2/min_duration
     // nodes that a legitimate repository could authorise in the same time,
     // so waiting N^2 doesn't work either...
-    if (candidate.timestamp < cursnapshot.timestamp)
+    if (candidate.getTimestamp() < cursnapshot.getTimestamp())
         return std::nullopt;
 
     // This is just to keep expected behaviour if the clock went back and
@@ -67,10 +67,10 @@ std::optional<RepositoryStructure::Breadcrumb> maybeUpdateBreadcrumb(
         breadcrumb.last_trusted_node_authorised_at + min_time_between_snapshots;
 
     // Note: candidate.timestamp < quarantine_ends does not imply an attack; we allow it.
-    auto const trusted_at = std::max(quarantine_ends, candidate.timestamp);
+    auto const trusted_at = std::max(quarantine_ends, candidate.getTimestamp());
     if (effective_now >= trusted_at)
         return RepositoryStructure::Breadcrumb {
-            .untrusted_begin = candidate.node.next(),
+            .untrusted_begin = candidate.getNode().next(),
             .last_trusted_node_authorised_at = trusted_at
         };
     else

@@ -27,7 +27,7 @@ add_subdirectory(libs/util)
 
 add_library(libdiffmonger STATIC
   # find src -type f | sort
-  src/BackendDriver.cpp
+  src/assert.hpp
   src/BackendDriver.hpp
   src/CommandLineInterface.cpp
   src/CommandLineInterface.hpp

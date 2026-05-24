@@ -31,21 +31,15 @@ static Uuid driverIdentityAndVersion()
 
 struct SnapshotIdImpl final : public BackendDriver::SnapshotId
 {
-    Node node;
     SnapshotGuid guid;
     SnapshotName name;
-    timestamp_t timestamp;
 
     template <typename Guid, typename Name>
     SnapshotIdImpl(
-        Node const node,
         Guid &&guid,
-        Name &&name,
-        timestamp_t const timestamp = BackendDriver::SnapshotId::timestamp_t::clock::now())
-        : node(node),
-          guid(std::forward<Guid>(guid)),
-          name(std::forward<Name>(name)),
-          timestamp(timestamp)
+        Name &&name)
+        : guid(std::forward<Guid>(guid)),
+          name(std::forward<Name>(name))
     {}
 
     std::string pretty() const override
@@ -62,20 +56,7 @@ struct SnapshotIdImpl final : public BackendDriver::SnapshotId
             .serialise(guid.str())
             .serialise(name.str());
 
-        return Encoded { .bytes = std::move(bytes),
-                         .node = node,
-                         .timestamp = timestamp };
-    }
-
-    Node getNode() const override
-    {
-        return node;
-    }
-
-    bool getTimestamp(timestamp_t &out) const override
-    {
-        out = timestamp;
-        return true;
+        return Encoded { .bytes = std::move(bytes) };
     }
 
     // Parses the encoded representation and constructs a SnapshotIdImpl,
@@ -99,10 +80,8 @@ struct SnapshotIdImpl final : public BackendDriver::SnapshotId
                 "Driver identity or version mismatch when decoding encoded snapshot");
 
         return std::make_unique<SnapshotIdImpl>(
-            encoded.node,
             SnapshotGuid{guid},
-            SnapshotName{name},
-            encoded.timestamp);
+            SnapshotName{name});
     }
 };
 }
@@ -185,7 +164,7 @@ public:
             // If this doesn't throw, then the snapshot already existed.
             auto const guid = zfs_get_guid(zfsCommand, { dataset, name });
             bool const already_existed = static_cast<bool>(maybe_exception);
-            return std::pair(std::make_unique<SnapshotIdImpl>(node, guid, name),
+            return std::pair(std::make_unique<SnapshotIdImpl>(guid, name),
                              already_existed);
         } catch (std::runtime_error const &)
         {

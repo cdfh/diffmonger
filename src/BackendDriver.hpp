@@ -30,24 +30,7 @@ public:
     {
     public:
         /**
-         * Timestamp type.
-         * Thankfully, the C++ standard now defines the epoch of std::chrono::sys_time
-         * (https://eel.is/c++draft/time.clock.system#overview-1),
-         * and so it is not implementation defined:
-         *
-         * > Objects of type system_clock represent wall clock time from the
-         * > system-wide realtime clock. Objects of type sys_time<Duration> measure
-         * > time since 1970-01-01 00:00:00 UTC excluding leap seconds.
-         * > This measure is commonly referred to as Unix time.
-         * > This measure facilitates an efficient mapping between sys_time
-         * > and calendar types ([time.cal]).
-         */
-        using timestamp_t = std::chrono::sys_time<std::chrono::nanoseconds>;
-
-        static_assert(std::is_same_v<timestamp_t::rep, int64_t>);
-
-        /**
-         * A (mostly) serialised representation of a SnapshotId.
+         * Serialised representation of a SnapshotId.
          */
         struct Encoded
         {
@@ -57,13 +40,8 @@ public:
              * was created by a version of itself that it is compatible with.
              */
             std::vector<std::byte> bytes;
-            Node node;
-            timestamp_t timestamp;
 
             auto operator<=>(Encoded const &) const = default;
-
-            std::vector<std::byte> serialise() const;
-            static Encoded deserialise(std::span<std::byte const> bytes);
         };
 
         /**
@@ -83,14 +61,14 @@ public:
          */
         virtual Encoded encoded() const = 0;
 
-        virtual Node getNode() const = 0;
-
+#if 0
         /**
          * Gets the UTC timestamp at which the underlying snapshot was
          * created and returns true,
          * or returns false if the timestamp is unknown.
          */
         virtual bool getTimestamp(timestamp_t &timestamp) const = 0;
+#endif
 
         std::unique_ptr<SnapshotId> clone(BackendDriver const &backendDriver) const
         {

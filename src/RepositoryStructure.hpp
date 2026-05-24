@@ -14,14 +14,88 @@
 #include <optional>
 #include <expected>
 #include <functional>
+#include <utility>
 
 namespace diffmonger {
 
 class KeyPair;
 
+/**
+ * Abstraction around the diffmonger repository directory.
+ *
+ * The diffmonger repository must satisfy the following constraint:
+ *
+ *   - The Fenwick path (including the root) for the most recent trusted node
+ *     (as represented in the current breadcrumb) must exist.
+ */
 class RepositoryStructure
 {
 public:
+
+    /**
+     * Timestamp type.
+     * Thankfully, the C++ standard now defines the epoch of std::chrono::sys_time
+     * (https://eel.is/c++draft/time.clock.system#overview-1),
+     * and so it is not implementation defined:
+     *
+     * > Objects of type system_clock represent wall clock time from the
+     * > system-wide realtime clock. Objects of type sys_time<Duration> measure
+     * > time since 1970-01-01 00:00:00 UTC excluding leap seconds.
+     * > This measure is commonly referred to as Unix time.
+     * > This measure facilitates an efficient mapping between sys_time
+     * > and calendar types ([time.cal]).
+     */
+    using timestamp_t = std::chrono::sys_time<std::chrono::nanoseconds>;
+    static_assert(std::is_same_v<timestamp_t::rep, int64_t>);
+
+    /**
+     * Class representing a stored node.
+     * Constructable only indirectly via RepositoryStructure::commit()
+     * and/or by deserialisation.
+     */
+    class NodeEntry
+    {
+    public:
+        friend class RepositoryStructure;
+        friend struct serialisation::Codec<NodeEntry>;
+
+        /**
+         * Class to encapsulate the encrypted session keys used to encrypt the node's
+         * payload data. This is stored in the NodeEntry rather than in the payload
+         * file itself to enable future versions of diffmonger to efficiently re-encrypt
+         * a repository without needing to decrypt and re-encrypt the entire payload.
+         */
+        struct EncryptedSessionKeys
+        {
+            std::vector<std::byte> bytes;
+            auto operator<=>(EncryptedSessionKeys const &) const = default;
+        };
+
+        Node getNode() const { return node; }
+        timestamp_t getTimestamp() const { return timestamp; }
+        BackendDriver::SnapshotId::Encoded const &getEncodedSnapshotId() const
+        { return encodedSnapshotId; }
+        EncryptedSessionKeys const &getEncryptedSessionKeys() const
+        { return encryptedSessionKeys; }
+
+        auto operator<=>(NodeEntry const &) const = default;
+    private:
+        Node node;
+        timestamp_t timestamp;
+        BackendDriver::SnapshotId::Encoded encodedSnapshotId;
+        EncryptedSessionKeys encryptedSessionKeys;
+
+        NodeEntry(Node node,
+                  timestamp_t timestamp,
+                  BackendDriver::SnapshotId::Encoded encodedSnapshotId,
+                  EncryptedSessionKeys encryptedSessionKeys)
+            : node(node),
+              timestamp(timestamp),
+              encodedSnapshotId(std::move(encodedSnapshotId)),
+              encryptedSessionKeys(std::move(encryptedSessionKeys))
+        {}
+    };
+
     /**
      * Hub for collecting state related to a snapshot prior to its permanent
      * inclusion in the repository as a diffmonger node.
@@ -68,7 +142,7 @@ public:
         TemporarySnapshot(TemporarySnapshot &&) noexcept = default;
         TemporarySnapshot &operator=(TemporarySnapshot &&) noexcept = default;
 
-        FdOwner &getFd();
+        FdOwner takeFd();
 
         /**
          * No cleanup logic in the destructor:
@@ -83,8 +157,7 @@ public:
          */
         ~TemporarySnapshot();
     private:
-        void commit(RepositoryStructure const &repositoryStructure,
-                    BackendDriver::SnapshotId::Encoded const &);
+        void commit(RepositoryStructure const &repositoryStructure, NodeEntry const &);
         std::shared_ptr<Impl> impl;
     };
 
@@ -107,16 +180,24 @@ public:
      * In this way, the current method is exception safe:
      * while the temporary directory may be left in a partial state upon an
      * exception being thrown, this partial state has no subsequent effect.
+     *
+     * The value in nodeEntry.timestamp must be equal or greater to the previous
+     * node's timestamp, otherwise the commited node and all nodes thereafter shall
+     * fall faul of trust invariants and shall never become trusted.
+     * This invariant is maintained by using the timestamp returned by
+     * getNextSnapshotNodeAndTimestamp().
      */
     void commit(TemporarySnapshot temporarySnapshot,
-                BackendDriver::SnapshotId::Encoded const &);
+                Node node,
+                timestamp_t timestamp,
+                BackendDriver::SnapshotId::Encoded encodedSnapshotId,
+                NodeEntry::EncryptedSessionKeys encryptedSessionKeys);
 
     std::filesystem::path getPayloadFile(Node const node) const;
 
-    BackendDriver::SnapshotId::Encoded getEncodedSnapshotId(Node const node) const;
+    NodeEntry getEncodedSnapshotId(Node const node) const;
 
-    std::optional<BackendDriver::SnapshotId::Encoded>
-    tryGetEncodedSnapshotId(Node const node) const;
+    std::optional<NodeEntry> tryGetEncodedSnapshotId(Node const node) const;
 
     /**
      * Returns a sorted vector of KeyPairs known to the repository.
@@ -143,16 +224,17 @@ public:
     std::vector<std::string> const &getInitArgs() const;
     Uuid getRepositoryStructureFormatUuid() const;
 
-    std::optional<BackendDriver::SnapshotId::Encoded>
+    std::optional<NodeEntry>
     getNodeRelativeToLastTrusted(std::make_signed_t<Node::value_t> offset) const;
 
     /**
      * Get all nodes, including untrusted nodes, up to (not including)
      * the given end node, if non-zero.
-     * If the given end node is zero, returns all nodes up to
-     * getNextsnapshotNode()
+     * If the given end node is Node::initial_value(), returns all nodes up to
+     * getNextSnapshotNode().
+     * The returned nodes are sorted in increasing order.
      */
-    std::vector<Node> getNodesIncludingUntrusted(Node end = Node{0}) const;
+    std::vector<Node> getNodesIncludingUntrusted(Node end = Node::initial_value()) const;
 
     /**
      * State regarding the most recently trusted node.
@@ -184,8 +266,10 @@ public:
         Node untrusted_begin;
         /**
          * Time at which the last trusted node became trusted.
+         * Across successive instances of Breadcrumb, this value must be monotonically
+         * increasing.
          */
-        BackendDriver::SnapshotId::timestamp_t last_trusted_node_authorised_at;
+        timestamp_t last_trusted_node_authorised_at;
     };
     Breadcrumb const &getBreadcrumb() const;
 
@@ -213,6 +297,8 @@ public:
         auto const node = getBreadcrumb().untrusted_begin;
         return node == Node::initial_value() ? std::nullopt : std::optional{node};
     }
+
+    std::pair<Node, timestamp_t> getNextSnapshotNodeAndTimestamp() const;
 
     /**
      * Returns the node of the next snapshot.
@@ -269,10 +355,8 @@ public:
 
 protected:
     std::filesystem::path pathForNode(Node const node) const;
-    std::expected<BackendDriver::SnapshotId::Encoded, std::system_error>
+    std::expected<NodeEntry, std::system_error>
     tryGetEncodedSnapshotId2(Node const node) const;
-    template <typename F>
-    void foreachNode(F &&f) const;
 private:
     /**
      * Lockfile fd, upon which a F_OFD_SETLK lock is obtain
@@ -289,6 +373,19 @@ private:
     Breadcrumb breadcrumb;
     std::shared_ptr<TemporarySnapshot::Impl> temporarySnapshotImpl;
 };
+
+
+namespace serialisation {
+template <>
+struct Codec<RepositoryStructure::NodeEntry>
+{
+    static void serialise(Serialiser &serialiser,
+                          RepositoryStructure::NodeEntry const &nodeEntry);
+
+    static RepositoryStructure::NodeEntry
+    deserialise(Deserialiser &deserialiser);
+};
+}
 
 }
 

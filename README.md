@@ -44,7 +44,7 @@ Diffmonger was designed to be resilient against the following threat model:
   or by flooding the repository with malignant snapshots in hope of forcing the remote
   mirror into pruning valid snapshots
   (see [Resilience to ransomware](#resilience-to-ransomware)).
-- The repository may be become available to malicious parties who
+- The repository may become available to malicious parties who
   attempt to brute force
   the passphrase in the distant future with currently unavailable technology
   (see [Resilience to brute force attacks](#resilience-to-brute-force-attacks)).
@@ -232,13 +232,14 @@ $$P(n) = n - \mathrm{LSB}(n),$$ and
 $$T(n) = n + 3\cdot\mathrm{LSB}(n),$$
 where $n \in \mathbb{Z}_{> 0}$ and
 $\mathrm{LSB}(n)$ is the value of the least significant set bit of $n$
-(i.e., so that if $n = \sum_{i \geq 0} \: c_i 2^i$, then $\mathrm{LSB}(n) = \min_{i \geq 0} \: c_i 2^i$).
+(i.e., so that if $n = \sum_{i \geq 0}\ c_i 2^i,$ where $c_i \in \{0,1\},$
+then $\mathrm{LSB}(n) = 2^{\min\{i \geq 0 : c_i = 1\}}$).
 If $n$ is a non-root node in the tree, then $P(n)$ is its parent
 and $T(n)$ is the point at which it shall be pruned from the tree
 (i.e., so that after insertion of node $T(n)$, node $n$ shall no longer exist).
 It immediately follows that the set of nodes alive after the insertion of node $n$
 is given by
-$$A_n = \{ k \in \mathbb{Z} \: \mid \: k \geq n \wedge T(k) > n \}.$$
+$$A_n = \{ k \in \mathbb{Z} \  \mid \  k \geq n \wedge T(k) > n \}.$$
 
 These dynamics give rise to the following three invariants:
 
@@ -250,7 +251,7 @@ These dynamics give rise to the following three invariants:
 1. After insertion of node $n$,
    then for all $m \in \mathbb{Z}$, $0 < m \leq n$,
    there always exist at least one alive node in
-   $\{ k \in \mathbb{Z} \: \mid \: n - m \; \leq \; k \; \leq \; n - \lfloor m/2 \rfloor\}$
+   $\{ k \in \mathbb{Z} \  \mid \  n - m \; \leq \; k \; \leq \; n - \lfloor m/2 \rfloor\}$
    (node distribution invariant).
 
 
@@ -260,9 +261,11 @@ Diffmonger's tree structure necessarily incurs some space overhead and write amp
 compared to storing snapshots as an unbroken linear chain of differences.
 Assuming that each snapshot introduces 1 unit of new, unique, incompressible data
 (i.e., so that compression and deduplication opportunities do not apply),
-then a linear chain is the optimal storage mechanism for avoid space overhead and write amplification.
+then a linear chain is the optimal storage mechanism to avoid space overhead and
+ write amplification.
 Diffmonger's amortised space consumption is a factor of 2.5 times the optimal,
-and its amortised write amplification grows with the logarithm of the number of snapshots taken.
+and its amortised write amplification grows with the logarithm of the number of
+ snapshots taken.
 A repository with $2^28$ commits will incur a total write amplification of 15x the optimal.
 
 # Usage
@@ -309,16 +312,92 @@ diffmonger R="$path" restore dataset="$zfs_dataset"
 ```
 
 **Restoration is destructive**: existing data and snapshots are irrecoverably lost.
-It is therefore expected to restore to a temporary dataset rather than restoring on top of
-existing data.
+It is therefore expected to restore to a temporary dataset.
 
-The `restore` command accepts a `node` parameter for restoring to a specific point:
+The `restore` command accepts a `node` parameter for restoring to a specific node:
 
 ```bash
-diffmonger R="$path" restore dataset="$zfs_dataset" node="$node"
+diffmonger R="$path" restore node="$node" dataset="$zfs_dataset"
 ```
 
 If left unspecified, the command restores to the most recently taken snapshot.
+
+If restoring to a historic node,
+the dataset and the repository become unaligned because the dataset has historic
+state rather than current state.
+To continue to use diffmonger for taking snapshots,
+this misalignment needs to be resolved,
+either by reverting the repository to the same historic state,
+or by keeping the dataset current.
+
+### Reverting the repository
+
+To revert the repository to an earlier state,
+use the `export-repository` command with a `node` parameter:
+
+```bash
+diffmonger R="$destination_repository" init zfs # ...
+diffmonger R="$destination_repository" init-keypair
+diffmonger R="$source_repository" \
+   export-repository cmd=diffmonger \
+                        =R="$destination_repository" \
+                        =snapshot-import \
+                        =dataset="$dataset" \
+                     node="$node" \
+                     dataset="$dataset"
+```
+
+This exports the given source repository, `$source_repository`,
+up to the given node (inclusive), to a newly created
+destination repository, `$destination_repository`.
+After completion, the destination repository can safely continue to take
+snapshots of the given dataset, `$dataset`:
+
+```bash
+diffmonger R="destination_repository` snapshot dataset="$dataset"
+```
+
+Reverting the repository in this way is a heavyweight operation:
+the source repository's available snapshot history, up to the given node,
+is replayed on the given dataset,
+with each restored snapshot being stored afresh in the destination repository.
+This approach is intended for recovery from a remote repository following a
+(local) ransomware attack.
+Suppose the local system became affected by ransomware sometime after
+creation of node `$node`. Then all subsequent nodes must be considered tainted,
+and further, the remote repository must be assumed to have spurious files
+injected into it by the ransomware. However, provided the remote repository
+was configured to enforce immutability of existing files,
+the `export-repository` command can cleanly recreate the repository as it
+existed just before the attack, resulting in a fresh,
+untainted repository that is safe for resumed regular usage.
+However, for everyday purposes, this methodology is heavyweight.
+
+### Reverting the dataset
+
+For restoring from ordinary disk failures or for reviewing individual files
+at historic nodes,
+it is overwhelmingly preferred to restore to a temporary dataset with the
+`restore` command, as described above, and use `rsync`, `tar`, or other tooling
+to synchronise the restored dataset to the live dataset.
+
+Diffmonger provides the `list-nodes` command to investigate which nodes are available for restoring:
+
+```bash
+diffmonger R=cdfh-diffmonger.LOkfZhQJFsyz list-nodes show-timestamps=true
+```
+
+Successive nodes can be restored onto the same temporary dataset without needing to
+remove the dataset between operations:
+
+```bash
+    diffmonger R="$primary_repository" list-nodes \
+        | {
+        while read node ; do
+            diffmonger R="$primary_repository" restore node="$node" \
+                       dataset="$DIFFMONGER_DATASET/diffmonger-temporary-dataset"
+        done ; }
+```
 
 ## Offline pruning
 
@@ -336,36 +415,15 @@ diffmonger R="$path" prune-repository
 
 ## Caveats
 
-### Interactions with non-diffmonger snapshots
+### Storage of dependent datasets and snapshots
 
-Diffmonger assumes it is the sole snapshot manager for its given dataset.
-This is as it would not normally make sense to directly create snapshots on that dataset
-outside of the diffmonger command. The reasons for this are:
-
-1. Diffmonger does not preserve existing snapshots in its storage format
-   (the underlying `zfs send` command is given neither `-R` nor `-I` parameters),
-   and so manually created snapshots would not be backed up.
-2. Manual use of `zfs rollback` will in the general case
-   destroy diffmonger snapshots,
-   which will result in future errors when creating subsequent diffmonger snapshots.
-
-If it is ever required to manually create a snapshot outside of the normal
-snapshot schedule, then the `diffmonger snapshot` command can be invoked directly,
-which will result in both a zfs snapshot being created and the same snapshot
-being backed up in the repository. This snapshot can then be restored to by the
-normal `diffmonger restore` mechanism. Note, however, that it continues to not
-be recommended or supported to restore to a live dataset,
-and so the snapshot should be restored to a temporary dataset and
-the filesystem contents transferred to the live dataset with `rsync`
-or other tool.
-This is currently required because restoring to a node other than the most recent
-has the effect of deleting the more recent nodes from the restored dataset,
-which means that subsequent `diffmonger snapshot` commands will not work
-on the restored dataset. This is recognised as a limitation and a fix is planned.
+Diffmonger stores only the zfs snapshots that it itself creates;
+it does not store any zfs snapshots that were created outside of diffmonger.
+Additionally, it does not store children/dependants of its given datasets.
 
 ### Immutable initialisation
 
-The repository can only be initialised once,
+A diffmonger repository is initialised only once,
 at which point its initialisation parameters become immutable.
 If it is later desired to change initialisation parameters
 (e.g., to enable or disable encryption),
@@ -380,20 +438,20 @@ This is intentional: there are existing widely available solutions for preventin
 and/or detecting corruption at a memory level (e.g., ECC memory),
 a filesystem level (e.g., zfs, btrfs),
 and at a file transfer level (e.g., rsync),
-and so the principal of separation of concern dictates
+and so the principle of separation of concern dictates
 that these tools should be used rather than diffmonger reimplementing their functionality
 locally.
-
+Nevertheless, diffmonger will detect corruption when restoring,
+but this requires a live dataset and for the repository passphrase to be given.
 
 
 ## Grammar
 
-Various diffmonger commands need to accept vector arguments in a way that is not well supported
-by the traditional `getopt` grammar.
+Various diffmonger commands need to accept vector arguments
+in a way that is not well supported by the traditional `getopt` grammar.
 In order to eliminate any potential for quoting bugs,
 diffmonger introduces a new grammar,
 which is defined in eBNF notation as:
-
 
        argv = subcommandargv { <$> subcommandargv }
        subcommandargv = subcommandname { <$> param }
@@ -441,7 +499,7 @@ This is useful in scripts that let the user append additional arguments to a com
 
        command param="default value" "${USERARGS[@]}"
 
-(using bash syntax far appending each element of the bash `USERARGS`
+(using bash syntax for appending each element of the bash `USERARGS`
 variable to the end of the command arguments).
 For bash scripts that seek to assign a parameter from a vector bash variable,
 the pattern substitution syntax can be used:

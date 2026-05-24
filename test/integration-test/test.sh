@@ -81,7 +81,8 @@ inner_test() {
                    encryption=true zfs
         diffmonger R="$primary_repository" init-keypair \
                    additional-passphrase-fd=file://<( echo_passphrase ) \
-                   no-passphrase=true
+                   no-passphrase=true \
+                   memlimit=8192
     fi
 
     diffmonger R="$primary_repository" show-init
@@ -116,7 +117,8 @@ inner_test() {
 
             diff <( cd "$primary_repository/snapshots" ; find -maxdepth 1 -type d |
                         perl -ne 'print "$1\n" if m#\./(\d+)$#' | sort -n ) \
-                 <( diffmonger alive-after node="$i" | sort -n ) || die "Snapshots dir differs from expectation"
+                            <( diffmonger alive-after node="$i" | sort -n ) \
+                            || die "Snapshots dir differs from expectation"
         fi
     done
 
@@ -135,7 +137,7 @@ inner_test() {
     diffmonger R="$secondary_repository" init encryption=false zfs
     diffmonger R="$primary_repository" export-repository \
                cmd="$DIFFMONGER_CMD" \
-                 =R="$( realpath "$secondary_repository" )" \
+                 =R="$secondary_repository" \
                  =snapshot-import \
                  =create-snapshot=false \
                  =dataset="$DIFFMONGER_DATASET/diffmonger-temporary-dataset" \
@@ -145,13 +147,15 @@ inner_test() {
 
     # Compare repository snapshot dirs
     diff <( cd "$primary_repository" && find snapshots | sort ) \
-         <( cd "$secondary_repository" && find snapshots | sort ) || \
-        die "Snapshot dirs differ"
+         <( cd "$secondary_repository" && find snapshots | sort ) \
+         || die "Snapshot dirs differ"
+
+    # Compare list-nodes output
+    diff <( diffmonger R="$primary_repository" list-nodes show-timestamps=true ) \
+         <( diffmonger R="$secondary_repository" list-nodes show-timestamps=true ) \
+         || die "list-nodes output differs"
 
     diffmonger R="$primary_repository" prune-repository
-    # TODO: Remove.
-    # diffmonger R="$secondary_repository" prune-dataset \
-    #            dataset="$DIFFMONGER_DATASET/diffmonger-temporary-dataset"
 
     rm -rf "$primary_repository"
     zfs destroy -R "$DIFFMONGER_DATASET/diffmonger-temporary-dataset"
@@ -179,6 +183,39 @@ inner_test() {
 
     [[ "$restored_guid" = "$stored_guid" ]] \
         || die "node restore guid mismatch: expected $stored_guid got $restored_guid"
+
+    # Re-export to $primary_repository (which was previously deleted)
+    # at the specific node and then restore to the most recent node.
+    diffmonger R="$primary_repository" init encryption=false zfs
+    zfs destroy -R "$DIFFMONGER_DATASET/diffmonger-temporary-dataset"
+    diffmonger R="$secondary_repository" export-repository \
+               cmd="$DIFFMONGER_CMD" \
+                 =R="$primary_repository" \
+                 =snapshot-import \
+                 =create-snapshot=false \
+                 =dataset="$DIFFMONGER_DATASET/diffmonger-temporary-dataset" \
+               no-passphrase=true \
+               additional-passphrase-fd=file://<( echo_passphrase ) \
+               node="$stored_node" \
+               dataset="$DIFFMONGER_DATASET/diffmonger-temporary-dataset"
+
+    zfs destroy -R "$DIFFMONGER_DATASET/diffmonger-temporary-dataset"
+    echo_passphrase | diffmonger R="$primary_repository" restore \
+                                 dataset="$DIFFMONGER_DATASET/diffmonger-temporary-dataset" \
+
+    restored_guid="$( get_latest_guid "$DIFFMONGER_DATASET/diffmonger-temporary-dataset" )"
+
+    [[ "$restored_guid" = "$stored_guid" ]] \
+        || die "node restore guid mismatch: expected $stored_guid got $restored_guid"
+
+    diffmonger R="$primary_repository" snapshot dataset="$DIFFMONGER_DATASET/diffmonger-temporary-dataset"
+
+    diffmonger R="$primary_repository" list-nodes \
+        | {
+        while read node ; do
+            diffmonger R="$primary_repository" restore node="$node" \
+                       dataset="$DIFFMONGER_DATASET/diffmonger-temporary-dataset"
+        done ; }
 
     # --------------------------
     # Cleanup

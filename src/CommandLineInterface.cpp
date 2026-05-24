@@ -59,7 +59,7 @@ struct DiffmongerNode
                         repositoryStructure.getNodeRelativeToLastTrusted(x.value);
                         if (!maybe_snapshot)
                             throw std::runtime_error("No such node");
-                        return maybe_snapshot->node;
+                        return maybe_snapshot->getNode();
                     } else if constexpr (std::is_same_v<T, LatestNode>)
                     {
                         auto const next = repositoryStructure.getNextSnapshotNode();
@@ -179,24 +179,6 @@ struct Main : RootCommand
                       "If the fd was created by "
                       "memfd_create() and it is sought to clear the memory after use, "
                       "then it is the caller's responsibility to do this."))
-              /*
-            "a high-entropy passphrase can be physically written on a post-it note and stuck "
-            "to the monitor; an attacker needs both the primary passphrase and the "
-            "additional passphrase. "
-            "This does nothing to defend against targeted local attacks, "
-            "but it makes remote-only attacks far more difficult. "
-            "It also makes distant future attacks "
-            "(i.e., attacks made in the distant future against your historic "
-            "archives of your data) "
-            "far harder."
-            "significantly reducing your surface area to attack. "
-            "It is intended that in addition to writing the passphrase on a postit note, "
-            "While password splitting
-            "While the post-it note doesn't
-            "As a convenience, a file path can also be given in the form \"file:///<PATH>\". "
-            "In either case, the entire file, up to EOF, is read and used as the passphrase; "
-            "ensure there is no trailing whitespace!");
-              */
         {}
 
         // Should only be called once; consumes additionalPassword's fd.
@@ -456,7 +438,11 @@ struct Main : RootCommand
                 Parameter::Defaulted{
                     {std::to_string(crypto_pwhash_MEMLIMIT_SENSITIVE)}},
                 "memlimit",
-                std::string("Memory limit for Argon2id"));
+                std::string("Memory limit for Argon2id. Must be in the interval [")
+                .append(std::to_string(crypto_pwhash_MEMLIMIT_MIN))
+                .append(", ")
+                .append(std::to_string(crypto_pwhash_MEMLIMIT_MAX))
+                .append("]"));
 
         void execute() override
         {
@@ -513,7 +499,10 @@ struct Main : RootCommand
         BooleanParameter &createSnapshots =
             emplaceParameter<BooleanParameter>(
                 Parameter::Defaulted{{"false"}},
-                "create-snapshot", "Must snapshots be created instead of imported?");
+                "create-snapshot",
+                "Create a snapshot on the given dataset instead of importing an existing "
+                "snapshot? This is only needed if the given command in some way "
+                "transforms the dataset.");
 
         void execute() override
         {
@@ -583,13 +572,17 @@ struct Main : RootCommand
                 .append(SnapshotImport::name)
                 .append(" to inherit both."));
 
+        DefaultedNodeParameter &nodeParameter = emplaceParameter<DefaultedNodeParameter>(
+            Parameter::Defaulted{{"+max"}}, "node", "Last node to be present in the export.");
+
         PasswordParameter passwordParameter{*this};
 
         void execute() override
         {
             ExportParams const exportParams = {
                 .password = passwordParameter.maybeReadPassword(*repositoryParams),
-                .importCommand = snapshotImportCommand.get()
+                .importCommand = snapshotImportCommand.get(),
+                .node = nodeParameter.get().toNode(*repositoryStructure)
             };
 
             auto backendDriverFactory = createBackendDriverFactory();
@@ -700,9 +693,9 @@ struct Main : RootCommand
         Command::emplaceSubCommand<Snapshot>(*this, "snapshot");
         Command::emplaceSubCommand<SnapshotImport>(*this, SnapshotImport::name);
         Command::emplaceSubCommand<Restore>(*this, "restore");
-        //Command::emplaceSubCommand<PruneDataset>(*this, "prune-dataset");
         Command::emplaceSubCommand<PruneRepository>(*this, "prune-repository");
         Command::emplaceSubCommand<ExportRepository>(*this, "export-repository");
+        Command::emplaceSubCommand<ListNodes>(*this, "list-nodes");
         Command::emplaceSubCommand<Help>(*this, "help");
     }
 

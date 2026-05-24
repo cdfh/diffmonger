@@ -127,6 +127,8 @@ public:
         return { start, nbytes };
     }
 
+    bool empty() const { return ptr == end; }
+
 private:
     std::byte const *ptr;
     std::byte const *end;

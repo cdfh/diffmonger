@@ -6,6 +6,7 @@
 #include "KeyPair.hpp"
 #include "sysutil.hpp"
 #include "Trust.hpp"
+#include "assert.hpp"
 
 #include <diffmonger/util/PidOwner.hpp>
 #include <diffmonger/util/misc.hpp>
@@ -20,7 +21,8 @@
 #include <span>
 #include <tuple>
 #include <array>
-#include <iomanip>
+#include <future>
+#include <thread>
 
 #include <unistd.h>
 #include <error.h>
@@ -43,13 +45,13 @@ struct MissingNode : std::runtime_error
 };
 
 void store_snapshot(RepositoryStructure &repositoryStructure,
+                    Node const node,
+                    RepositoryStructure::timestamp_t timestamp,
                     BackendDriver::SnapshotId const &snapshotId,
                     BackendDriver::SnapshotId const *maybeParentSnapshotId,
                     RepositoryParams const &repositoryParams,
                     BackendDriver &backendDriver)
 {
-    Node const node = snapshotId.getNode();
-
     auto temporarySnapshot = repositoryStructure.checkOutTemporarySnapshot();
 
     auto const storeSnapshotOrDiff =
@@ -68,47 +70,40 @@ void store_snapshot(RepositoryStructure &repositoryStructure,
             }
         };
 
+    RepositoryStructure::NodeEntry::EncryptedSessionKeys encryptedSessionKeys;
+
     if (repositoryParams.encryption)
     {
         auto driver_to_encryption_pair = FdPipePair::create(O_CLOEXEC);
 
-        // Important: this needs to be done /before/ backendDriver.initial()
-        // or backendDriver.diff().
-        // This is because both backendDriver methods block until the backend process
-        // finishes,
+        std::packaged_task task{
+            [fromfd = std::move(driver_to_encryption_pair.read_end),
+             tofd = temporarySnapshot.takeFd(),
+             keyPairs = repositoryStructure.readKeyPairs()] () mutable
+            {
+                return
+                    encryptToFd(keyPairs, std::move(fromfd), std::move(tofd));
+            }};
+
+        auto future = task.get_future();
+
+        // Important: the thread needs to be created /before/ storeSnapshotOrDiff().
+        // This is because the latter blocks until the backend process finishes,
         // and so if we've not already set up a consuming end on the pipe,
         // the backendDriver will end up blocking indefinitely once the pipe becomes full.
-        auto encryptionPid = PidOwner::runInChild(
-            [&]
-            {
-                // Important: must close() the write_end otherwise EOF will never
-                // be sent to the reader.
-                driver_to_encryption_pair.write_end.reset();
-
-                encryptToFd(
-                    repositoryStructure.readKeyPairs(),
-                    std::move(driver_to_encryption_pair.read_end),
-                    std::move(temporarySnapshot.getFd()));
-            });
-
-        // Important: if this isn't close()ed, then storeSnapshotOrDiff hangs if the child
-        // throws an exception; this is because the read_end won't send EOF if
-        // it is still open in the parent. We rely upon the process exec()ed by
-        // storeSnapshotOrDiff being killed by SIGPIPE if the above child dies.
-        driver_to_encryption_pair.read_end.reset();
-        temporarySnapshot.getFd().reset();
+        std::jthread thread(std::move(task));
 
         storeSnapshotOrDiff(std::move(driver_to_encryption_pair.write_end));
 
-        // Don't rely on the PidOwner destructor, it can't throw!
-        encryptionPid.wait_or_throw();
+        encryptedSessionKeys = future.get();
     } else
     {
-        storeSnapshotOrDiff(std::move(temporarySnapshot.getFd()));
+        storeSnapshotOrDiff(temporarySnapshot.takeFd());
     }
 
-    repositoryStructure.commit(std::move(temporarySnapshot),
-                               snapshotId.encoded());
+    repositoryStructure.commit(
+        std::move(temporarySnapshot),
+        node, timestamp, snapshotId.encoded(), std::move(encryptedSessionKeys));
 }
 
 std::unique_ptr<BackendDriver::SnapshotId>
@@ -116,7 +111,8 @@ nodeToSnapshotId(RepositoryStructure const &repositoryStructure,
                  BackendDriver &backendDriver,
                  Node const node)
 {
-    return backendDriver.snapshotId(repositoryStructure.getEncodedSnapshotId(node));
+    return backendDriver.snapshotId(
+        repositoryStructure.getEncodedSnapshotId(node).getEncodedSnapshotId());
 }
 
 template <typename F>
@@ -196,7 +192,7 @@ bool _snapshot(RepositoryStructure &repositoryStructure,
     //   This function only adds snapshots, it does not itself prune snapshots.
     //   Adding snapshots is safe, so no need to consider invalids when adding snapshots.
 
-    Node const node = repositoryStructure.getNextSnapshotNode();
+    auto const [node, timestamp] = repositoryStructure.getNextSnapshotNodeAndTimestamp();
 
     // Pruning.
     // Pruning intentionally occurs before taking the snapshot.
@@ -206,7 +202,7 @@ bool _snapshot(RepositoryStructure &repositoryStructure,
     prune(repositoryStructure,
           [&] (Node const node) // Node may have already been pruned; this is okay.
           {
-              std::cout << "Pruning " << node.value << "\n";
+              std::cerr << "Pruning " << node.value << "\n";
               try
               {
                   // Does not throw if non-existing.
@@ -216,7 +212,7 @@ bool _snapshot(RepositoryStructure &repositoryStructure,
                   if (auto const maybeSnapshotId =
                       repositoryStructure.tryGetEncodedSnapshotId(node))
                       backendDriver.remove_snapshot(
-                          *backendDriver.snapshotId(*maybeSnapshotId));
+                          *backendDriver.snapshotId(maybeSnapshotId->getEncodedSnapshotId()));
               }
               // If the snapshot does not exist in the backend,
               // then nodeToSnapshotId() will throw.
@@ -224,7 +220,6 @@ bool _snapshot(RepositoryStructure &repositoryStructure,
               // it anyway!
               catch (BackendDriver::SnapshotDoesNotExist const &) {}
           });
-
 
     auto const maybeParentSnapshotId =
         node.fenwick_maybe_parent()
@@ -247,12 +242,13 @@ bool _snapshot(RepositoryStructure &repositoryStructure,
     auto const [snapshot, already_old] =
         backendDriver.snapshot(node, repositoryStructure.getRepositoryUuid());
 
-    store_snapshot(
-        repositoryStructure,
-        *snapshot,
-        maybeParentSnapshotId.get(),
-        repositoryParams,
-        backendDriver);
+    store_snapshot(repositoryStructure,
+                   node,
+                   timestamp,
+                   *snapshot,
+                   maybeParentSnapshotId.get(),
+                   repositoryParams,
+                   backendDriver);
 
     return !already_old;
 }}
@@ -280,7 +276,8 @@ void snapshot_import(RepositoryStructure &repositoryStructure,
     // Protocol between snapshot_import() and export_repository().
     auto const stdinbytes = ioutil::read2(FdOwner::dup(STDIN_FILENO));
 
-    auto const encoded = BackendDriver::SnapshotId::Encoded::deserialise(stdinbytes);
+    auto const nodeEntry =
+        serialisation::Deserialiser{stdinbytes}.deserialise<RepositoryStructure::NodeEntry>();
 
     /*
      * TOOD: In the long run, it would be nice to be able to continue from
@@ -301,19 +298,19 @@ void snapshot_import(RepositoryStructure &repositoryStructure,
      *      does not change after adoption, so it's trivial to verify the already
      *      stored snapshot corresponds to the currently restored snapshot.
      */
-    if (repositoryStructure.nodeExists(encoded.node))
+    if (repositoryStructure.nodeExists(nodeEntry.getNode()))
         throw std::runtime_error("Cannot import snapshot: node already exists");
 
-    auto snapshotId =
+    auto const snapshotId =
         params.create_snapshot
         // Node created by /creating/ a new snapshot.
-        ? backendDriver.snapshot(encoded.node,
+        ? backendDriver.snapshot(nodeEntry.getNode(),
                                  repositoryStructure.getRepositoryUuid()).first
         // Node created by /adopting/ the existing snapshot.
-        : backendDriver.snapshotId(encoded);
+        : backendDriver.snapshotId(nodeEntry.getEncodedSnapshotId());
 
     auto const maybeParentSnapshotId =
-        encoded.node.fenwick_maybe_parent()
+        nodeEntry.getNode().fenwick_maybe_parent()
         .transform(
             [&] (Node const parent)
             {
@@ -323,41 +320,13 @@ void snapshot_import(RepositoryStructure &repositoryStructure,
 
     // Note: no need to prune after calling store_snapshot():
     // the exporting command will have only exported alive snapshots.
-    store_snapshot(
-        repositoryStructure,
-        *snapshotId,
-        maybeParentSnapshotId.get(),
-        repositoryParams,
-        backendDriver);
-}
-
-namespace {
-template <typename F>
-void withDecryptedInput(FdOwner input,
-                        DecryptedKeyPair const &decryptedKeyPair,
-                        F &&f)
-{
-    // Note: No close-on-exec.
-    auto decryption_to_driver_pair = FdPipePair::create(0);
-
-    auto decryptionPid = PidOwner::runInChild(
-        [&]
-        {
-            // Important: must close() the unused end (read_end)!
-            decryption_to_driver_pair.read_end.reset();
-
-            decryptFromFd(decryptedKeyPair,
-                          std::move(input),
-                          std::move(decryption_to_driver_pair.write_end));
-        });
-
-    input.reset();
-    decryption_to_driver_pair.write_end.reset();
-
-    f(std::move(decryption_to_driver_pair.read_end));
-
-    decryptionPid.wait_or_throw();
-}
+    store_snapshot(repositoryStructure,
+                   nodeEntry.getNode(),
+                   nodeEntry.getTimestamp(),
+                   *snapshotId,
+                   maybeParentSnapshotId.get(),
+                   repositoryParams,
+                   backendDriver);
 }
 
 
@@ -366,7 +335,8 @@ void restore(RepositoryStructure const &repositoryStructure,
              BackendDriver &backendDriver,
              RestoreParams const &params,
              bool const restore_all_available_nodes,
-             std::function<void(std::unique_ptr<BackendDriver::SnapshotId>)>
+             std::function<void(BackendDriver::SnapshotId const &,
+                                RepositoryStructure::NodeEntry const &)>
              const &uponEachSnapshot = {})
 {
     std::unique_ptr<DecryptedKeyPair> const decryptedKeyPair =
@@ -379,15 +349,35 @@ void restore(RepositoryStructure const &repositoryStructure,
         : std::unique_ptr<DecryptedKeyPair>{};
 
     auto const decrypted =
-        [&] (Node const node, auto const &f)
+        [&] (RepositoryStructure::NodeEntry const &nodeEntry, auto const &f)
         {
-            auto input = repositoryStructure.createPayloadFdForReading(node);
+            auto input = repositoryStructure.createPayloadFdForReading(nodeEntry.getNode());
 
             if (decryptedKeyPair)
             {
                 fprintf(stderr, "encryption enabled for repository %s\n",
                         repositoryStructure.getRepository().c_str());
-                withDecryptedInput(std::move(input), *decryptedKeyPair, f);
+
+                auto decryption_to_driver_pair = FdPipePair::create();
+
+                std::packaged_task task{
+                    [fromfd=std::move(input),
+                     tofd=std::move(decryption_to_driver_pair.write_end),
+                     encryptedSessionKeys=nodeEntry.getEncryptedSessionKeys(),
+                     &decryptedKeyPair=*decryptedKeyPair] () mutable
+                    {
+                        decryptFromFd(decryptedKeyPair,
+                                      encryptedSessionKeys,
+                                      std::move(fromfd), std::move(tofd));
+                    }};
+
+                auto future = task.get_future();
+
+                std::jthread thread(std::move(task));
+
+                f(std::move(decryption_to_driver_pair.read_end));
+
+                future.get();
             } else
             {
                 fprintf(stderr, "no encryption enabled\n");
@@ -416,25 +406,28 @@ void restore(RepositoryStructure const &repositoryStructure,
         // up to and including the given node. If fewer are desired, the user should specify
         // required_nodes_only.
 
-        // readSnapshots(): output sorted by node.
-        for (Node const node: repositoryStructure.getNodesIncludingUntrusted())
+        // Iterates in increasing order.
+        for (Node const node: repositoryStructure.getNodesIncludingUntrusted(params.node.next()))
         {
-            if (node > params.node)
-                break;
-            if (nodes.contains(node.fenwick_parent())
-                || (node == Node::initial_value()))
-                nodes.emplace(node);
+            always_assert(node <= params.node, "restore: node <= params.node");
+            always_assert(
+                (node == Node::initial_value()) || nodes.contains(node.fenwick_parent()),
+                "restore: nodes don't contain fenwick parent");
+
+            nodes.emplace(node);
         }
     }
 
     for (auto const node: nodes)
     {
-        auto snapshotId = nodeToSnapshotId(repositoryStructure, backendDriver, node);
+        auto const nodeEntry = repositoryStructure.getEncodedSnapshotId(node);
+        auto const snapshotId = backendDriver.snapshotId(nodeEntry.getEncodedSnapshotId());
+
         std::cerr << "restoring snapshot: " + snapshotId->pretty_diagnostics() << std::endl;
         if (!backendDriver.exists(*snapshotId) || !params.skip_existing)
         {
             decrypted(
-                node,
+                nodeEntry,
                 [&] (FdOwner in)
                 {
                     if (node == Node::initial_value())
@@ -452,7 +445,7 @@ void restore(RepositoryStructure const &repositoryStructure,
         } else std::cerr << "(skipped)\n";
 
         if (uponEachSnapshot)
-            uponEachSnapshot(std::move(snapshotId));
+            uponEachSnapshot(*snapshotId, nodeEntry);
     }
 }
 
@@ -470,7 +463,7 @@ void prune_repository(RepositoryStructure &repositoryStructure,
                       RepositoryParams const &repositoryParams,
                       PruneParams const &)
 {
-    using timestamp_t = BackendDriver::SnapshotId::timestamp_t;
+    using timestamp_t = RepositoryStructure::timestamp_t;
     auto const now = timestamp_t::clock::now();
     /*
      * Note: the following loop does pruning,
@@ -514,18 +507,9 @@ ExitStatus export_repository(RepositoryStructure &repositoryStructure,
                              BackendDriver &backendDriver,
                              ExportParams const &exportParams)
 {
-    Node node;
-
-    if (Node const next = repositoryStructure.getNextSnapshotNode();
-        next == Node::initial_value())
-        // Nothing to do.
-        return ExitStatus::SUCCESS;
-    else
-        node = {next.value - 1};
-
     RestoreParams const restoreParams {
         .password = exportParams.password,
-        .node = node,
+        .node = exportParams.node,
         .skip_existing = false
     };
 
@@ -538,9 +522,11 @@ ExitStatus export_repository(RepositoryStructure &repositoryStructure,
         backendDriver,
         restoreParams,
         true,
-        [&] (std::unique_ptr<BackendDriver::SnapshotId> snapshotId)
+        [&] (BackendDriver::SnapshotId const &,
+             RepositoryStructure::NodeEntry const &nodeEntry)
         {
-            // O_CLOEXEC is important: the child can't have access to the write end
+            // O_CLOEXEC is important: the child (from systemvp3())
+            // can't have access to the write end
             // (or else it will never receive EOF when reading from the read end).
             auto pipePair = FdPipePair::create(O_CLOEXEC);
 
@@ -552,7 +538,8 @@ ExitStatus export_repository(RepositoryStructure &repositoryStructure,
                                                argv,
                                                std::move(pipePair.read_end));
 
-                    auto const serialised = snapshotId->encoded().serialise();
+                    std::vector<std::byte> serialised;
+                    serialisation::Serialiser{serialised}.serialise(nodeEntry);
 
                     // Protocol between export_repository() and snapshot_import().
                     ioutil::write2(std::move(pipePair.write_end), serialised);
@@ -598,7 +585,7 @@ void show_init(RepositoryStructure const &repositoryStructure,
                 args.push_back(nullptr);
 
                 execvp(args[0], const_cast<char **>(args.data()));
-                ::error(EXIT_FAILURE, errno, "Could not run bush");
+                ::error(EXIT_FAILURE, errno, "Could not run bash");
             });
 
         pid.wait_or_throw();
@@ -622,12 +609,11 @@ void list_nodes(RepositoryStructure const &repositoryStructure,
             auto const encoded = repositoryStructure.getEncodedSnapshotId(node);
 
             std::time_t const tt =
-                BackendDriver::SnapshotId::timestamp_t::clock::to_time_t(encoded.timestamp);
+                RepositoryStructure::timestamp_t::clock::to_time_t(encoded.getTimestamp());
 
             std::tm tm = *std::gmtime(&tt);
 
-            std::cout << " ";
-            std::cout << std::put_time(&tm, "-%Y-%m-%d-%Hh%Mm-UTC");
+            std::cout << std::put_time(&tm, "\t%Y-%m-%d-%Hh%Mm-UTC");
         }
 
         std::cout << "\n";

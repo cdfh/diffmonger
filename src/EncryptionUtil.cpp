@@ -39,8 +39,9 @@ static constexpr size_t ciphertextMaxChunkSize =
 
 static_assert(ciphertextMaxChunkSize <= std::numeric_limits<NbytesT>::max());
 
-void encryptToFd(std::span<std::unique_ptr<KeyPair> const> const keyPairs,
-                 FdOwner fromfd, FdOwner tofd)
+RepositoryStructure::NodeEntry::EncryptedSessionKeys
+encryptToFd(std::span<std::unique_ptr<KeyPair> const> const keyPairs,
+            FdOwner fromfd, FdOwner tofd)
 {
     if (sodium_init() < 0)
         throw std::runtime_error("libsodium init failed");
@@ -51,6 +52,8 @@ void encryptToFd(std::span<std::unique_ptr<KeyPair> const> const keyPairs,
 
     // Init secret stream
     crypto_secretstream_xchacha20poly1305_state state{};
+
+    RepositoryStructure::NodeEntry::EncryptedSessionKeys encryptedSessionKeys;
 
     // Encrypt the symmetric key with the recipient's public key and output encrypted key.
     for (auto const &keyPair: keyPairs)
@@ -63,17 +66,11 @@ void encryptToFd(std::span<std::unique_ptr<KeyPair> const> const keyPairs,
                             keyPair->getPubKey().data()) != 0)
             throw std::runtime_error("Failed to encrypt symmetric key");
 
-        bool const is_last = keyPair == keyPairs.back();
-
         auto const &keyId = keyPair->getKeyId();
-        // Using raw byte serialisation rather than the normal serialisation API so that the output
-        // length is known at compile time---this is beneficial during the decryption phase.
-        std::vector<unsigned char> out;
-        out.insert(out.end(), keyId.begin(), keyId.end());
-        out.insert(out.end(), encryptedSymKey.begin(), encryptedSymKey.end());
-        out.push_back(is_last);
 
-        ioutil::write(tofd, std::as_bytes(std::span(out)));
+        serialisation::Serialiser{encryptedSessionKeys.bytes}
+            .serialise(keyId)
+            .serialise(encryptedSymKey);
     }
 
     // Output encryption header to begin encryption.
@@ -81,8 +78,8 @@ void encryptToFd(std::span<std::unique_ptr<KeyPair> const> const keyPairs,
         std::array<unsigned char, crypto_secretstream_xchacha20poly1305_HEADERBYTES> header{};
         if (crypto_secretstream_xchacha20poly1305_init_push(
                 &state, header.data(), symKey.getUPointer()) != 0)
-            throw std::runtime_error("Failed to init secret stream");
-        ioutil::write(tofd, std::as_bytes(std::span(header.begin(), header.end())));
+           throw std::runtime_error("Failed to init secret stream");
+        ioutil::write(tofd, std::as_bytes(std::span(header)));
     }
 
     std::vector<std::byte> buffer_in(plaintextChunkSize);
@@ -114,9 +111,13 @@ void encryptToFd(std::span<std::unique_ptr<KeyPair> const> const keyPairs,
         ioutil::write(tofd, serialisation::to_bytes(static_cast<NbytesT>(nbytes)));
         ioutil::write(tofd, std::as_bytes(std::span(buffer_out.data(), nbytes)));
     }
+
+    return encryptedSessionKeys;
 }
 
 void decryptFromFd(DecryptedKeyPair const &decryptedKeyPair,
+                   RepositoryStructure::NodeEntry::EncryptedSessionKeys const
+                   &encryptedSessionKeys,
                    FdOwner fromfd, FdOwner tofd)
 {
     if (sodium_init() < 0)
@@ -126,7 +127,10 @@ void decryptFromFd(DecryptedKeyPair const &decryptedKeyPair,
 
     // Decrypt the session key to symKey
     bool key_found = false;
-    for (bool is_last = false; !is_last; )
+
+    for (serialisation::Deserialiser deserialiser{encryptedSessionKeys.bytes};
+         !deserialiser.empty();
+        )
     {
         std::array<unsigned char,
                    crypto_box_SEALBYTES + crypto_aead_xchacha20poly1305_IETF_KEYBYTES>
@@ -134,16 +138,9 @@ void decryptFromFd(DecryptedKeyPair const &decryptedKeyPair,
 
         KeyPair::KeyIdType keyId;
 
-        std::vector<unsigned char>
-            entry(keyId.size() + encryptedSymKey.size() + sizeof(is_last));
-
-        ioutil::readBytesExact(fromfd, std::as_writable_bytes(std::span(entry)));
-
-        memcpy(keyId.data(), entry.data(), keyId.size());
-        memcpy(encryptedSymKey.data(), entry.data() + keyId.size(), encryptedSymKey.size());
-        memcpy(&is_last,
-               entry.data() + keyId.size() + encryptedSymKey.size(),
-               sizeof(is_last));
+        deserialiser
+            .deserialise(keyId)
+            .deserialise(encryptedSymKey);
 
         if (keyId == decryptedKeyPair.getKeyPair().getKeyId())
         {

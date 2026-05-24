@@ -1,6 +1,5 @@
 #include "RepositoryStructure.hpp"
 #include "KeyPair.hpp"
-
 #include "cstdio-util.hpp"
 
 #include <diffmonger/util/Serialisation.hpp>
@@ -89,6 +88,40 @@ getKeyFiles(std::filesystem::path const &repository)
 
 }
 
+
+namespace serialisation {
+void Codec<RepositoryStructure::NodeEntry>::serialise(
+    Serialiser &serialiser,
+    RepositoryStructure::NodeEntry const &nodeEntry)
+{
+    serialiser
+        .serialise(nodeEntry.getNode().value)
+        .serialise(nodeEntry.getTimestamp())
+        .serialise(std::span(nodeEntry.getEncodedSnapshotId().bytes))
+        .serialise(nodeEntry.getEncryptedSessionKeys().bytes);
+}
+
+RepositoryStructure::NodeEntry
+Codec<RepositoryStructure::NodeEntry>::deserialise(Deserialiser &deserialiser)
+{
+    Node node;
+    RepositoryStructure::timestamp_t timestamp;
+    std::vector<std::byte> encoded_bytes;
+    std::vector<std::byte> encryptedSessionKeys;
+
+    deserialiser
+        .deserialise(node.value)
+        .deserialise(timestamp)
+        .deserialise(encoded_bytes)
+        .deserialise(encryptedSessionKeys);
+
+    return RepositoryStructure::NodeEntry{
+        node, timestamp,
+        BackendDriver::SnapshotId::Encoded{std::move(encoded_bytes)},
+        RepositoryStructure::NodeEntry::EncryptedSessionKeys{std::move(encryptedSessionKeys)}};
+}
+}
+
 struct RepositoryStructure::TemporarySnapshot::Impl
 {
     std::filesystem::path repository;
@@ -120,7 +153,7 @@ struct RepositoryStructure::TemporarySnapshot::Impl
     std::filesystem::path getPath() const { return repository/temporarySnapshotDirName(); }
 };
 
-FdOwner &RepositoryStructure::TemporarySnapshot::getFd() { return impl->fd; }
+FdOwner RepositoryStructure::TemporarySnapshot::takeFd() { return std::move(impl->fd); }
 
 RepositoryStructure::TemporarySnapshot::TemporarySnapshot(
     std::shared_ptr<Impl> impl)
@@ -133,14 +166,15 @@ RepositoryStructure::TemporarySnapshot::~TemporarySnapshot()
 {
 }
 
-// TODO: Should lock the breadcrumb file on filesystem.
 void RepositoryStructure::TemporarySnapshot::commit(
     RepositoryStructure const &repositoryStructure,
-    BackendDriver::SnapshotId::Encoded const &encoded)
+    NodeEntry const &nodeEntry)
 {
-    auto const rename_to = repositoryStructure.pathForNode(encoded.node);
+    auto const rename_to = repositoryStructure.pathForNode(nodeEntry.node);
 
-    ioutil::writefile(impl->getIdFile(), encoded.serialise(), 0666);
+    std::vector<std::byte> bytes;
+    serialisation::Serialiser{bytes}.serialise(nodeEntry);
+    ioutil::writefile(impl->getIdFile(), bytes, 0666);
 
     try
     {
@@ -151,7 +185,7 @@ void RepositoryStructure::TemporarySnapshot::commit(
             throw std::runtime_error(
                 (std::ostringstream{}
               << "Node "
-              << encoded.node.value
+              << nodeEntry.node.value
               << "already exists in repository; this is unexpected").str());
         throw;
     }
@@ -169,24 +203,31 @@ RepositoryStructure::checkOutTemporarySnapshot()
 
 
 void RepositoryStructure::commit(TemporarySnapshot temporarySnapshot,
-                                 BackendDriver::SnapshotId::Encoded const &encoded)
+                                 Node node,
+                                 timestamp_t timestamp,
+                                 BackendDriver::SnapshotId::Encoded encodedSnapshotId,
+                                 NodeEntry::EncryptedSessionKeys encryptedSessionKeys)
 {
     if (temporarySnapshotImpl != temporarySnapshot.impl)
         throw std::invalid_argument("Invalid TemporarySnapshot: owner mismatch");
     this->temporarySnapshotImpl.reset();
 
-    temporarySnapshot.commit(*this, encoded);
+    NodeEntry const nodeEntry{
+        node,
+        timestamp,
+        std::move(encodedSnapshotId),
+        std::move(encryptedSessionKeys)};
+    temporarySnapshot.commit(*this, nodeEntry);
 
     // Note: it is okay if the following never happens (e.g., due to unexpected interrupt,
     // poweroff, etc). The Controller doesn't rely upon the breadcrumb for correctness,
     // only for efficiency. If the breadcrumb is stale, the Controller will safely
     // traverse until it reaches the end.
     writeBreadcrumb(
-        Breadcrumb { .untrusted_begin = encoded.node.next(),
-                     .last_trusted_node_authorised_at = encoded.timestamp
+        Breadcrumb { .untrusted_begin = nodeEntry.node.next(),
+                     .last_trusted_node_authorised_at = nodeEntry.timestamp
         });
 }
-
 
 std::filesystem::path RepositoryStructure::getPayloadFile(Node const node) const
 {
@@ -194,7 +235,7 @@ std::filesystem::path RepositoryStructure::getPayloadFile(Node const node) const
 }
 
 
-std::expected<BackendDriver::SnapshotId::Encoded, std::system_error>
+std::expected<RepositoryStructure::NodeEntry, std::system_error>
 RepositoryStructure::tryGetEncodedSnapshotId2(Node const node) const
 {
     auto const bytes = ioutil::tryReadFile(pathForNode(node)/idFileName());
@@ -202,7 +243,7 @@ RepositoryStructure::tryGetEncodedSnapshotId2(Node const node) const
     if (!bytes)
         return std::unexpected(bytes.error());
 
-    auto out = BackendDriver::SnapshotId::Encoded::deserialise(*bytes);
+    auto out = serialisation::Deserialiser{bytes.value()}.deserialise<NodeEntry>();
 
     if (out.node != node)
         throw std::runtime_error("Node mismatch in repository: repository in invalid state");
@@ -210,7 +251,7 @@ RepositoryStructure::tryGetEncodedSnapshotId2(Node const node) const
     return out;
 }
 
-std::optional<BackendDriver::SnapshotId::Encoded>
+std::optional<RepositoryStructure::NodeEntry>
 RepositoryStructure::tryGetEncodedSnapshotId(Node const node) const
 {
     auto out = tryGetEncodedSnapshotId2(node);
@@ -224,7 +265,7 @@ RepositoryStructure::tryGetEncodedSnapshotId(Node const node) const
         throw out.error();
 }
 
-BackendDriver::SnapshotId::Encoded
+RepositoryStructure::NodeEntry
 RepositoryStructure::getEncodedSnapshotId(Node const node) const
 {
     auto out = tryGetEncodedSnapshotId2(node);
@@ -263,26 +304,6 @@ std::vector<std::unique_ptr<KeyPair>> RepositoryStructure::readKeyPairs() const
     return out;
 }
 
-// Function called in unspecified order.
-template <typename F>
-void RepositoryStructure::foreachNode(F &&f) const
-{
-    for (auto const &entry:
-             std::filesystem::directory_iterator{repository/snapshotsDirName()})
-    {
-        auto const filename = entry.path().filename();
-        auto const &filename_str = filename.native();
-
-        bool const isdir = entry.is_directory();
-
-        // Some systems will produce stray files, e.g., ".DS_Store" on MacOS,
-        // and so this just ignores unexpected files isn't of throwing.
-        if (isdir && std::all_of(filename_str.begin(), filename_str.end(),
-                                 [] (char c) { return std::isdigit(c); }))
-            f(Node{std::stoull(filename_str)});
-    }
-}
-
 
 std::vector<std::string> const &RepositoryStructure::getInitArgs() const
 {
@@ -295,8 +316,12 @@ Uuid RepositoryStructure::getRepositoryStructureFormatUuid() const
     return repositoryStructureFormatUuid;
 }
 
-std::vector<Node> RepositoryStructure::getNodesIncludingUntrusted(Node const end) const
+std::vector<Node> RepositoryStructure::getNodesIncludingUntrusted(Node const maybe_end) const
 {
+    Node const end =
+        maybe_end == Node::initial_value()
+        ? getNextSnapshotNode() : std::min(maybe_end, getNextSnapshotNode());
+
     std::vector<Node> out;
 
     if (breadcrumb.untrusted_begin == Node::initial_value())
@@ -310,15 +335,12 @@ std::vector<Node> RepositoryStructure::getNodesIncludingUntrusted(Node const end
                 // (so long as it has all nodes in the fenwick path).
                 // This can happen if poweroff occurred after pruning but before
                 // taking a snapshot.
-                if (nodeExists(node))
+                if ((node < end) && nodeExists(node))
                     out.push_back(node);
             });
 
-    [&] (Node const end)
-    {
-        for (auto node = breadcrumb.untrusted_begin; node != end; node = node.next())
-            out.push_back(node);
-    }(end == Node{0} ? getNextSnapshotNode() : std::min(end, getNextSnapshotNode()));
+    for (auto node = breadcrumb.untrusted_begin; node < end; node = node.next())
+        out.push_back(node);
 
     std::sort(out.begin(), out.end());
 
@@ -389,7 +411,7 @@ Uuid RepositoryStructure::getRepositoryUuid() const
 }
 
 
-std::optional<BackendDriver::SnapshotId::Encoded>
+std::optional<RepositoryStructure::NodeEntry>
 RepositoryStructure::getNodeRelativeToLastTrusted(
     std::make_signed_t<Node::value_t> const offset) const
 {
@@ -442,14 +464,27 @@ void RepositoryStructure::writeBreadcrumb(Breadcrumb const &breadcrumb)
                                   breadcrumb.last_trusted_node_authorised_at};
 }
 
-Node RepositoryStructure::getNextSnapshotNode() const
+std::pair<Node, RepositoryStructure::timestamp_t>
+RepositoryStructure::getNextSnapshotNodeAndTimestamp() const
 {
+    timestamp_t timestamp =
+        breadcrumb.untrusted_begin == Node::initial_value()
+        ? timestamp_t::clock::now()
+        : std::max(timestamp_t::clock::now(),
+                   getEncodedSnapshotId(Node{breadcrumb.untrusted_begin.value - 1}).timestamp);
     Node prev = breadcrumb.untrusted_begin;
     while (true)
         if (auto const next = tryGetEncodedSnapshotId(prev))
+        {
             prev = next->node;
-        else
-            return prev;
+            timestamp = std::max(next->timestamp, timestamp);
+        } else
+            return {prev, timestamp};
+}
+
+Node RepositoryStructure::getNextSnapshotNode() const
+{
+    return getNextSnapshotNodeAndTimestamp().first;
 }
 
 
@@ -476,6 +511,9 @@ RepositoryStructure::RepositoryStructure(std::filesystem::path const &repository
     : lockfd{
             [&]
             {
+                if (!std::filesystem::exists(repository))
+                    throw std::runtime_error("Repository does not exist: " + repository.native());
+
                 auto const lockpath = repository/lockFileName();
                 auto out =
                     FdOwner::from_syscall(open(lockpath.c_str(),
@@ -528,8 +566,7 @@ RepositoryStructure::RepositoryStructure(std::filesystem::path const &repository
                                     breadcrumb.last_trusted_node_authorised_at};
         } else
         {
-            breadcrumb = Breadcrumb{Node{0},
-                                    BackendDriver::SnapshotId::timestamp_t::min()};
+            breadcrumb = Breadcrumb{Node{0}, timestamp_t::min()};
         }
     }
 }

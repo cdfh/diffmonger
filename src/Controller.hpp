@@ -58,6 +58,10 @@ struct ExportParams
 {
     std::shared_ptr<PasswordBuffer> password;
     std::vector<std::string> importCommand;
+    /**
+     * Last node to be included in the export (inclusive).
+     */
+    Node node;
 };
 
 struct ShowInitParams

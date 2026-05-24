@@ -65,7 +65,7 @@ DatasetSnapshotName DatasetSnapshotName::fromString(std::string_view const str)
 {
     auto const it = std::find(str.begin(), str.end(), '@');
     if (it == str.end())
-        throw std::invalid_argument(std::string("Invalid DatesetSnapshotName: ").append(str));
+        throw std::invalid_argument(std::string("Invalid DatasetSnapshotName: ").append(str));
     return { DatasetName(std::string(str.begin(), it)),
              SnapshotName(std::string(std::next(it), str.end())) };
 }

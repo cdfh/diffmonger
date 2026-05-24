@@ -239,10 +239,6 @@ inline uint64_t time_of_demise(uint64_t const node)
     return node + 3*(node & -node);
 }
 
-// Identical to deriving process() from alive_after() for alive_after() as given below?
-// Verified numerically for i up to 100,000,000
-// (max_nalive was 52).
-
 /**
  * Calls the given functor on each node, in order from greatest first,
  * that should be deleted just after the creation of the given node.
