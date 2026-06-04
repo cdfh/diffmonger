@@ -5,6 +5,13 @@
 #include <cassert>
 #include <stdexcept>
 
+/**
+ * \file diffmonger.hpp
+ * \brief Low-level primitives for diffmonger's tree structure.
+ *
+ */
+
+
 namespace diffmonger::tree {
 
 /**
@@ -193,6 +200,9 @@ inline uint64_t time_of_demise(uint64_t const node)
     if (node == 0)
         throw std::invalid_argument("time_of_demise(0) is undefined");
 
+    if (node >= (uint64_t(1) << 62))
+        throw std::invalid_argument("Node too big");
+
     // Note:
     // Let node = (2q + 1)*2^(m - 1).
     // Then T(node) = time_of_demise(node) = node + 3*LSB(node)
@@ -357,7 +367,6 @@ void prune(uint64_t const node, F &&fdelete)
             //   T(j) = (2q - 3)*2^(m - 1) + 3*2^(m - 1)
             //        = (2q - 3 + 3)*2^(m - 1)
             //        = q*2^m = node.
-            // QED.
 
             uint64_t const j = node - k;
             fdelete(j);

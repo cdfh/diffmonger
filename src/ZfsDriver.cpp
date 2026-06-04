@@ -114,11 +114,6 @@ class ZfsBackendDriverImpl : public ZfsBackendDriver
         return snapshotIdImpl;
     }
 
-    void verify(SnapshotId const &snapshotId) const override
-    {
-        castAndVerify(snapshotId);
-    }
-
     bool exists(SnapshotId const &snapshotId) const override
     {
         try

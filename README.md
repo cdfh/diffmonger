@@ -164,8 +164,9 @@ The tree contains only 9 nodes despite 24 snapshots having been taken,
 and so it is apparent that most snapshots were short lived and have since been pruned.
 To visualise the sparsity of the tree,
 Figure 2 shows the tree as it would exist had no nodes been pruned
-(pruned nodes are unshaded).
-This tree is a regular [Fenwick tree](https://en.wikipedia.org/wiki/Fenwick_tree).
+(pruned nodes are unshaded);
+without pruning, the tree becomes a regular
+[Fenwick tree](https://en.wikipedia.org/wiki/Fenwick_tree).
 
 ![Figure 2: The tree after the insertion of the 24 nodes, with pruned nodes shown (unshaded). The tree is rightwards leaning, with the greatest depth of 5 at the right spine and a depth of 2 at the left spine (note: this is a description of the current tree for readers without access to images; in the general case, a Fenwick tree is not always deepest at the right spine, but is always right leaning).](./docs/tree-23.svg)
 
@@ -185,7 +186,7 @@ those nodes include 1000000, 999999, 999998, 999996, and 999992.
 Represented as offsets from the most recently inserted node,
 these are 0, -1, -2, -4, and -8.
 While this initially appears to be a sequence of 0 followed by successive negative powers of two,
-the sequence later goes on to make minor deviations from this pattern.
+the sequence later goes on to make deviations from this pattern.
 However, these deviations are minor (shifts and additional insertions)
 and do not change the trend of an approximately doubling progression.
 
@@ -193,7 +194,7 @@ This density structure is perhaps most readily apparent by plotting
 the nodes as spikes on a number line.
 Figures 5, 6, and 7 show the nodes present in the 24-tree, 7920-tree, and 1000001-tree, respectively,
 each plotted as upwards ticks on a number line with 0 at the left and values increasing to the right.
-Also plotted are ticks at the positions of $\{n, n - 2^0, n - 2^1, \ldots\},$
+Also plotted are ticks at the positions of $`\{n, n - 2^0, n - 2^1, \ldots,\}`$
 where $n$ is the most recently inserted node.
 While the upper ticks often do not align with the lower ticks,
 they have a similar density structure.
@@ -208,38 +209,43 @@ they have a similar density structure.
 
 ![Figure 7: The nodes of the 1000001-tree, plotted as upper spikes on a number line. Relative to the right, spikes are at 0, -1, -2, -4, -8, -16, -32, -64, -128, -192, -320, -576, -1088, -1600, -2624, -4672, -8768, -16960, -33344, -49728, -82496, -148032, -213568, -344640, -475712, -737856, -1000000.](./docs/comb-1000000.svg)
 
-With these examples in mind,
-the benefit the density structure has for a backup system can now be shown.
-Suppose that after taking the snapshot corresponding to node 1,000,000,
+To demonstrate the benefit of this density structure,
+suppose that after taking the snapshot corresponding to node 1,000,000,
 it is discovered that ransomware has been silently encrypting files for an unknown length of time.
 The immediate instinct is to restore to the previous node, i.e., node 999,999.
-However, upon doing so, it is discovered that the snapshot at this node is also affected,
-and walking further back in snapshot history, it becomes apparent that the ransomware had been
-silently encrypting files at a trickle rate for a prolonged period,
-evading detection.
+However, upon doing so, it is discovered that the snapshot at this node is also affected.
+Walking further back in snapshot history, it becomes apparent that the ransomware had been
+silently doing damage for a prolonged period, evading detection.
 Perhaps investigation reveals that the system became compromised 241 snapshots ago,
 i.e., corresponding to node 999,759.
 Unfortunately, this node no longer exists at the time of the ransomware being discovered (node 1,000,000),
 however,
 two nodes are nearby: nodes 999,680 and 999,808.
-Despite only 27 nodes spanning a history of 1,000,001 snapshots,
-it was possible to find a node only 79 snapshots prior to the target node.
+Despite only 27 nodes being stored, spanning a history of 1,000,001 snapshots,
+it was possible to find a stored node only 79 snapshots prior to the target node.
 
 ## Mathematical details
 
 The tree's unusual structure arises from two functions,
-$$P(n) = n - \mathrm{LSB}(n),$$ and
-$$T(n) = n + 3\cdot\mathrm{LSB}(n),$$
-where $n \in \mathbb{Z}_{> 0}$ and
-$\mathrm{LSB}(n)$ is the value of the least significant set bit of $n$
-(i.e., so that if $n = \sum_{i \geq 0}\ c_i 2^i,$ where $c_i \in \{0,1\},$
-then $\mathrm{LSB}(n) = 2^{\min\{i \geq 0 : c_i = 1\}}$).
+```math
+P(n) = n - \mathrm{LSB}(n),
+```
+and
+```math
+T(n) = n + 3\cdot\mathrm{LSB}(n),
+```
+where $`n \in \mathbb{Z}_{> 0}`$ and
+$`\mathrm{LSB}(n)`$ is the value of the least significant set bit of $n$
+(i.e., so that if $`n = \sum_{i \geq 0}\ c_i 2^i,`$ where $`c_i \in \{0,1\},`$
+then $`\mathrm{LSB}(n) = 2^{\min\{i \geq 0 : c_i = 1\}}`$).
 If $n$ is a non-root node in the tree, then $P(n)$ is its parent
 and $T(n)$ is the point at which it shall be pruned from the tree
 (i.e., so that after insertion of node $T(n)$, node $n$ shall no longer exist).
 It immediately follows that the set of nodes alive after the insertion of node $n$
 is given by
-$$A_n = \{ k \in \mathbb{Z} \  \mid \  k \geq n \wedge T(k) > n \}.$$
+```math
+A_n = \{ k \in \mathbb{Z} \  \mid \  k \leq n \wedge T(k) > n \}.
+```
 
 These dynamics give rise to the following three invariants:
 
@@ -247,13 +253,14 @@ These dynamics give rise to the following three invariants:
    a path exists from the inserted node to the root that is $O(\log n)$ in depth
    (lifetime invariant).
 1. The total number of stored snapshots in the diffmonger repository at the time of
-   taking the $n$-th snapshot is ${O(\log n)}$ (repository size invariant).
+   taking the $n$-th snapshot is $`{O(\log n)}`$ (repository size invariant).
 1. After insertion of node $n$,
-   then for all $m \in \mathbb{Z}$, $0 < m \leq n$,
+   then for all $`m \in \mathbb{Z}`$, $`0 < m \leq n`$,
    there always exist at least one alive node in
-   $\{ k \in \mathbb{Z} \  \mid \  n - m \; \leq \; k \; \leq \; n - \lfloor m/2 \rfloor\}$
+   $`\{ k \in \mathbb{Z} \  \mid \  n - m \; \leq \; k \; \leq \; n - \lfloor m/2 \rfloor\}`$
    (node distribution invariant).
 
+Proofs of these invariants are given in comments in [diffmonger.hpp](src/diffmonger.hpp).
 
 ## Efficiency analysis
 

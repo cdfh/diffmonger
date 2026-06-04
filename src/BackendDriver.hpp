@@ -61,15 +61,6 @@ public:
          */
         virtual Encoded encoded() const = 0;
 
-#if 0
-        /**
-         * Gets the UTC timestamp at which the underlying snapshot was
-         * created and returns true,
-         * or returns false if the timestamp is unknown.
-         */
-        virtual bool getTimestamp(timestamp_t &timestamp) const = 0;
-#endif
-
         std::unique_ptr<SnapshotId> clone(BackendDriver const &backendDriver) const
         {
             return backendDriver.snapshotId(encoded());
@@ -156,23 +147,11 @@ public:
         Uuid const &uuid) = 0;
 
     /**
-     * Ensure the given snapshot exists and is valid, so far as the backend can check,
-     * throwing SnapshotDoesNotExist or SnapshotInvalid
-     * (both deriving from std::runtime_error) otherwise.
-     *
-     * Design notes: this throws rather than returning as the expectation
-     * is that the snapshot
-     * will exist; if it doesn't, it's because it's been deleted or corrupted external to
-     * diffmonger.
-     * Controlling logic should not use this to query whether a given snapshot exists;
-     * it should know that the snapshot _should_ exist, using this function
-     * purely to confirm that nothing outside its control has changed this.
-     *
-     *
-     * TODO: It does not make sense to cache the verify() outcome,
-     * given that remove_snapshot() would invalid that cached value.
+     * Returns true if the given snapshot exists and is valid,
+     * returns false if it does not exist, and throws SnapshotInvalid
+     * (deriving from std::runtime_error) if it exists but is not valid
+     * (i.e., does not match the snapshot represented by the given SnapshotId).
      */
-    virtual void verify(SnapshotId const &snapshotId) const = 0;
     virtual bool exists(SnapshotId const &snapshotId) const = 0;
 
     /**
@@ -206,6 +185,14 @@ public:
      *   - zfs --version
      *   - /sys/module/zfs/version
      *   - modinfo zfs
+     *
+     * This version information is stored, upon taking a snapshot,
+     * in the repository in a file
+     * identified by the version string's hash (i.e., content-derived addressing).
+     * Each snapshot's NodeEntry stores this hash so that if at any future point
+     * a snapshot file cannot be restored, the user has information regarding its
+     * provenance so as to aid recovery.
+     * TODO: None of the above is currently implemented.
      */
     virtual std::string version() const = 0;
 
