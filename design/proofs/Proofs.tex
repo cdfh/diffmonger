@@ -1,0 +1,1288 @@
+\documentclass{article}
+
+\usepackage{amsmath, amssymb, amsthm}
+\usepackage{array, booktabs, longtable, microtype}
+\usepackage[hidelinks]{hyperref}
+
+% No line breaks inside a formula in the text.
+\relpenalty=10000
+\binoppenalty=10000
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\newtheorem{proposition}[theorem]{Proposition}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{assumption}[theorem]{Assumption}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\LSB}{\mathrm{LSB}}
+\newcommand{\pc}{\mathrm{pc}}
+\newcommand{\Path}{\mathrm{path}}
+
+\begin{document}
+
+\title{The diffmonger tree:\\ proofs of its invariants and efficiency}
+\author{}
+\date{}
+\maketitle
+
+\begin{abstract}
+  Diffmonger is an incremental backup tool that keeps its snapshots as the nodes of a tree,
+  each stored as the difference from its parent,
+  and prunes the tree on a fixed schedule as it grows.
+  This paper proves the properties of that tree on which diffmonger relies:
+  those that its protocol depends on
+  (\texttt{design/design.md}, section 1, ``Properties of the tree''),
+  and the three invariants and the efficiency figures given in its documentation.
+  It also proves that the functions of \texttt{src/diffmonger.hpp} that implement the tree are correct.
+  Section~\ref{sec:summary} lists each claim with the result that proves it.
+\end{abstract}
+
+\section{Introduction}
+
+Diffmonger is an incremental backup tool.
+Every snapshot that it takes becomes a node of a tree,
+and the nodes are numbered $0, 1, 2, \ldots$ in the order of their creation.
+Node 0, the root, holds the first snapshot in full;
+every other node holds the difference between its parent's snapshot and its own,
+so that a snapshot is restored by applying the differences along the path from the root to its node.
+
+Two rules give the tree its shape.
+The first is that the parent of node $n > 0$ is $n$ with its lowest set bit cleared;
+without pruning, the tree would be a Fenwick tree~\cite{fenwick}.
+The second is that node $n > 0$ is pruned when node $n + 3\cdot\LSB(n)$ is created,
+where $\LSB(n)$ is the value of the lowest set bit of $n$.
+Half of the nodes are therefore pruned after three more nodes have been created,
+a quarter after six, an eighth after twelve, and so on.
+The nodes that remain are dense near the newest node and sparse far from it.
+
+This paper proves the properties of the tree that diffmonger relies on, and those that its documentation states.
+After the creation of node $n \geq 1$:
+\begin{itemize}
+\item every node that remains can be restored, because every node on its path to the root remains
+  (Theorem~\ref{thm:closure}),
+  and restoring it takes at most $\lfloor \log_2 n \rfloor + 1$ nodes besides itself (Theorem~\ref{thm:depth});
+\item at most $2\left(\lfloor \log_2 n \rfloor + 1\right)$ nodes remain (Corollary~\ref{cor:size});
+\item going back from the newest node, the gaps between the nodes that remain never shrink,
+  and at most double from one to the next (Theorem~\ref{thm:spacing}),
+  so that for every distance $d \leq n$ some node lies between $n - d$ and $n - \lfloor d/2 \rfloor$
+  (Theorem~\ref{thm:geom});
+\item if every snapshot adds one unit of data,
+  the nodes that remain hold less than twice what an unbroken chain of differences holds,
+  about $1 + \ln 2$ times as much on average,
+  and less than $\tfrac52$ times as much just before pruning
+  (Theorems~\ref{thm:space}, \ref{thm:average-space} and~\ref{thm:peak});
+  and writing all the nodes takes about $\tfrac12\log_2 n$ times what writing the chain takes
+  (Theorem~\ref{thm:write});
+\item for snapshots of any size, provided that the sizes of their differences satisfy a triangle inequality,
+  the nodes that remain hold at most twice what the chain holds,
+  and at most three times as much just before pruning (Theorem~\ref{thm:space-any});
+  and writing all the nodes takes at most $\lfloor \log_2 n \rfloor + 1$ times what writing the chain takes
+  (Theorem~\ref{thm:write-any}).
+\end{itemize}
+The paper also proves that the functions of the implementation compute what they are defined to compute:
+in particular, that \texttt{alive\_after} and \texttt{prune} enumerate the nodes that remain
+and the nodes to be pruned (Theorems~\ref{thm:alive-after} and~\ref{thm:prune}).
+
+Section~\ref{sec:notation} fixes the notation and defines the tree.
+Section~\ref{sec:structural} proves the structural properties on which the protocol depends.
+Section~\ref{sec:structure} gives an explicit description of the set of nodes that remain,
+and derives its size and spacing.
+Sections~\ref{sec:alive-after} to~\ref{sec:pruning} deal with the functions of the code,
+and Section~\ref{sec:efficiency} with space and writes.
+Section~\ref{sec:summary} lists each claim of the design, the documentation and the code
+with the result that proves it.
+Section~\ref{sec:related} relates the tree to earlier work.
+
+\section{Notation and preliminaries}\label{sec:notation}
+
+Throughout, nodes are non-negative integers, and every variable is an integer unless stated otherwise.
+
+The \emph{bits} of an integer $n \geq 0$ are the digits $\beta_i \in \{0, 1\}$ of its binary expansion
+$n = \sum_{i \geq 0} \beta_i 2^i$.
+Bit $i$ of $n$, the bit at \emph{position} $i$, is \emph{set} if $\beta_i = 1$ and \emph{clear} if $\beta_i = 0$,
+and $\pc(n)$ is the number of set bits of $n$.
+For $n \geq 1$ I write
+\[
+L = \lfloor \log_2 n \rfloor,
+\]
+so that $2^L \leq n < 2^{L+1}$: bit $L$ is the highest set bit of $n$, and $n$ has $L + 1$ binary digits.
+The letter $L$ always refers to the $n$ under discussion.
+
+\begin{definition}[Least significant bit]\label{def:lsb}
+  For $n > 0$, with bits $\beta_i$, the \emph{least significant bit} of $n$ is
+  \[
+  \LSB(n) = \min\{2^i \mid i \geq 0,\ \beta_i = 1\},
+  \]
+  the value of its lowest set bit.
+  $\LSB(0)$ is not defined.
+\end{definition}
+
+\begin{lemma}[Properties of the least significant bit]\label{lem:lsb}
+  Let $n > 0$ and $k \geq 0$.
+  \begin{enumerate}
+  \item $\LSB(n) = 2^k$ if and only if $n = a\cdot 2^k$ for some odd $a > 0$.
+  \item $\LSB(n) = 2^k$ if and only if $n \equiv 2^k \pmod{2^{k+1}}$.
+  \item $\LSB(2^k n) = 2^k\cdot\LSB(n)$.
+  \item If $2^k$ divides $n$, then $\LSB(n) \geq 2^k$.
+  \item $\LSB(n) \leq n$, with equality if and only if $n$ is a power of two.
+  \end{enumerate}
+\end{lemma}
+\begin{proof}
+  Let $\LSB(n) = 2^\ell$, so that bit $\ell$ of $n$ is set and every bit below it is clear.
+  Then $n = 2^\ell\bigl(1 + \sum_{i > \ell} \beta_i 2^{i - \ell}\bigr)$ is an odd multiple of $2^\ell$:
+  say $n = a\cdot 2^\ell$ with $a$ odd.
+  A positive integer is the product of an odd number and a power of two in only one way,
+  so $n$ is an odd multiple of $2^k$ exactly when $k = \ell$.
+  This is (1).
+
+  For (2), by (1), $\LSB(n) = 2^k$ exactly when $n$ is an odd multiple of $2^k$,
+  that is, when $n = (2q + 1)2^k = q\cdot 2^{k+1} + 2^k$ for some $q \geq 0$.
+  For (3), $2^k n = a\cdot 2^{k + \ell}$, and so $\LSB(2^k n) = 2^{k+\ell}$ by (1).
+  For (4), if $2^k$ divides $a\cdot 2^\ell$, then $2^k$ divides $2^\ell$, because $a$ is odd.
+  For (5), $n = a\cdot 2^\ell \geq 2^\ell$, with equality exactly when $a = 1$,
+  that is, when $n$ is a power of two.
+\end{proof}
+
+\begin{definition}[Parent]\label{def:pt}
+  For $n > 0$, the \emph{parent} of node $n$ is
+  \[
+  P(n) = n - \LSB(n),
+  \]
+  which is $n$ with its lowest set bit cleared.
+  By Lemma~\ref{lem:lsb}(5), $0 \leq P(n) < n$.
+  I write $P^{(j)}(n)$ for $P$ applied $j$ times to $n$, where this is defined:
+  \begin{align*}
+    P^{(0)}(n) &= n,\\
+    P^{(j+1)}(n) &= P(P^{(j)}(n)) \quad\text{if } P^{(j)}(n) > 0.
+  \end{align*}
+\end{definition}
+
+\begin{definition}[Time of demise]\label{def:time-of-demise}
+  The \emph{time of demise} of node $n$, also called its \emph{death point}, is
+  \[
+  T(n) = \begin{cases}
+    +\infty & \text{if } n = 0,\\
+    n + 3\cdot\LSB(n) & \text{otherwise.}
+  \end{cases}
+  \]
+  Node $n > 0$ is removed from the tree when node $T(n)$ is created (Remark~\ref{rem:tree}):
+  it is said to \emph{die} at $T(n)$, and its \emph{lifetime} is $T(n) - n = 3\cdot\LSB(n)$.
+  Node 0 never dies.
+\end{definition}
+
+\begin{definition}[Alive set]\label{def:alive}
+  For $n \geq 0$, the \emph{alive set} after node $n$ is
+  \[
+  A_n = \{k \geq 0 \mid k \leq n \ \text{and}\ T(k) > n\},
+  \]
+  the set of nodes created up to $n$ that have not died by then.
+  A node of $A_n$ is said to be \emph{alive} after $n$.
+\end{definition}
+
+\begin{definition}[Pruned set]\label{def:pruned}
+  For $n \geq 0$, the \emph{pruned set} of node $n$ is
+  \[
+  D_n = \{k > 0 \mid T(k) = n\},
+  \]
+  the set of nodes that die at $n$.
+\end{definition}
+
+\begin{definition}[Fenwick path]\label{def:fenpath}
+  For $n \geq 0$, the \emph{Fenwick path} of node $n$, or simply its \emph{path}, is the set of nodes
+  \[
+  \Path(n) = \{P^{(0)}(n), P^{(1)}(n), \ldots, P^{(j)}(n)\},
+  \]
+  where $j$ is such that $P^{(j)}(n) = 0$.
+  There is exactly one such $j$, because $P$ strictly decreases its argument;
+  it is the \emph{length} of the path.
+  So $\Path(0) = \{0\}$, and $\Path(n) = \{n\} \cup \Path(P(n))$ for $n > 0$.
+\end{definition}
+
+\begin{remark}[The tree]\label{rem:tree}
+  These definitions describe diffmonger's tree as follows.
+  Let $S_n$ be the tree after the creation of node $n$.
+  Then $S_0$ consists of node 0 alone,
+  and $S_{n+1}$ is formed from $S_n$ by adding node $n + 1$ as the right-most child of node $P(n + 1)$
+  and then removing the nodes of $D_{n+1}$.
+  Theorem~\ref{thm:evolution} shows that the nodes of $S_n$ are exactly those of $A_n$,
+  and Theorem~\ref{thm:closure} shows that the parent of each is also in $A_n$,
+  so that each $S_n$ is indeed a tree.
+  Every node other than 0 is stored as the difference from its parent,
+  so restoring node $n$ takes exactly the nodes of $\Path(n)$.
+\end{remark}
+
+\begin{remark}[The functions of the code]\label{rem:code}
+  In \texttt{src/diffmonger.hpp}, four functions implement these definitions directly.
+  For $n > 0$ the expression \verb|n & -n| is $\LSB(n)$:
+  in two's complement, $-n$ is $n$ with every bit inverted, plus 1,
+  so its bits agree with those of $n$ up to and including the lowest set bit of $n$,
+  and differ above it.
+  Hence:
+  \begin{itemize}
+  \item \verb|fenwick_parent(n)| returns \verb|n - (n & -n)|, which is $P(n)$ for $n > 0$;
+  \item \verb|fenwick_path_exc_root(n, f)|, for as long as $n > 0$,
+    calls \verb|f| on $n$ and replaces $n$ by \verb|n - (n & -n)|:
+    it calls \verb|f| on the nodes of $\Path(n)$ other than 0, in decreasing order;
+    and \verb|fenwick_path_inc_root(n, f)| does the same and then calls \verb|f| on 0;
+  \item \verb|time_of_demise(n)| returns \verb|n + 3*(n & -n)|, which is $T(n)$ for $n > 0$,
+    and refuses $n = 0$.
+  \end{itemize}
+  The functions \verb|alive_after| and \verb|prune|, which enumerate $A_n$ and $D_n$, are less direct.
+  Sections~\ref{sec:alive-after} and~\ref{sec:pruning} prove them correct.
+\end{remark}
+
+\section{Structural properties}\label{sec:structural}
+
+This section proves the properties of the tree on which the protocol depends:
+that the alive set contains the path of each of its nodes,
+how it changes from one node to the next,
+and that pruning never removes a node that a restore needs.
+
+\begin{lemma}[Binary expansion of the path]\label{lem:expansion}
+  Let $n > 0$ have the binary expansion
+  \[
+  n = \sum_{i = 1}^{k} 2^{a_i}, \qquad a_1 > a_2 > \cdots > a_k \geq 0,
+  \]
+  so that $k = \pc(n)$.
+  Then, for $0 \leq j \leq k$,
+  \[
+  P^{(j)}(n) = \sum_{i = 1}^{k - j} 2^{a_i},
+  \]
+  and $\LSB(P^{(j)}(n)) = 2^{a_{k - j}}$ for $j < k$.
+  In particular $P^{(k)}(n) = 0$:
+  the Fenwick path of $n$ has length $\pc(n)$,
+  and its nodes other than 0 are $n$ with its lowest $j$ set bits cleared, for $0 \leq j < \pc(n)$.
+\end{lemma}
+\begin{proof}
+  For $0 \leq j < k$, the sum
+  $\sum_{i = 1}^{k - j} 2^{a_i} = 2^{a_{k-j}}\bigl(1 + \sum_{i = 1}^{k - j - 1} 2^{a_i - a_{k-j}}\bigr)$
+  is an odd multiple of $2^{a_{k-j}}$, because $a_i > a_{k-j}$ for $i < k - j$;
+  so its $\LSB$ is $2^{a_{k-j}}$, by Lemma~\ref{lem:lsb}(1).
+  It remains to prove the formula for $P^{(j)}(n)$, which I do by induction on $j$.
+  For $j = 0$ it is the expansion of $n$.
+  Suppose that it holds for some $j < k$.
+  Then $P^{(j)}(n)$ is positive, with $\LSB$ equal to $2^{a_{k - j}}$, and so
+  \[
+    P^{(j + 1)}(n) = P(P^{(j)}(n))
+    = \sum_{i = 1}^{k - j} 2^{a_i} - 2^{a_{k - j}}
+    = \sum_{i = 1}^{k - (j + 1)} 2^{a_i}. \qedhere
+  \]
+\end{proof}
+
+\begin{lemma}[A parent outlives its child]\label{lem:parent-outlives}
+  For $k > 0$, $T(P(k)) > T(k)$: the parent of a node dies after the node does.
+\end{lemma}
+\begin{proof}
+  If $P(k) = 0$ then $T(P(k)) = +\infty$.
+  Otherwise let $\LSB(k) = 2^\ell$, so that $k = a\cdot 2^\ell$ with $a$ odd (Lemma~\ref{lem:lsb}(1)),
+  and $a \geq 3$ because $P(k) = (a - 1)2^\ell$ is not 0.
+  As $a - 1$ is even, $2^{\ell+1}$ divides $P(k)$,
+  and so $\LSB(P(k)) \geq 2^{\ell + 1}$ by Lemma~\ref{lem:lsb}(4).
+  Therefore
+  \[
+  T(P(k)) = k - 2^\ell + 3\cdot\LSB(P(k)) \geq k - 2^\ell + 6\cdot 2^\ell > k + 3\cdot 2^\ell = T(k). \qedhere
+  \]
+\end{proof}
+
+\begin{theorem}[The alive set is closed under parents]\label{thm:closure}
+  If $k \in A_n$ then
+  \[
+  \Path(k) \subseteq A_n.
+  \]
+  So a repository that holds exactly the nodes of $A_n$ holds everything needed to restore each of them.
+\end{theorem}
+\begin{proof}
+  It suffices to show that if $k \in A_n$ and $k > 0$ then $P(k) \in A_n$;
+  the claim then follows by repeating this step along the path.
+  Indeed, $P(k) < k \leq n$, while $T(P(k)) > T(k) > n$ by Lemma~\ref{lem:parent-outlives}.
+\end{proof}
+
+\begin{lemma}[The root and the two newest nodes are alive]\label{lem:zero-alive}
+  For all $n \geq 0$, $0 \in A_n$ and $n \in A_n$; and for $n \geq 1$, $n - 1 \in A_n$.
+\end{lemma}
+\begin{proof}
+  Node 0 is in $A_n$ because $T(0) = +\infty$.
+  Every $k > 0$ has $\LSB(k) \geq 1$, and so $T(k) \geq k + 3$.
+  Hence $T(n) > n$ if $n > 0$, and $T(n - 1) \geq n + 2 > n$ if $n - 1 > 0$.
+\end{proof}
+
+\begin{corollary}[The Fenwick path is alive]\label{cor:path-alive}
+  For all $n \geq 0$, $\Path(n) \subseteq A_n$;
+  and for $n \geq 1$, $\Path(n - 1) \subseteq A_n$.
+\end{corollary}
+\begin{proof}
+  By Lemma~\ref{lem:zero-alive}, $n$ and $n - 1$ are in $A_n$;
+  by Theorem~\ref{thm:closure}, so are their paths.
+\end{proof}
+
+\begin{theorem}[Evolution of the alive set]\label{thm:evolution}
+  For all $n \geq 0$, $D_{n+1} \subseteq A_n$ and
+  \[
+  A_{n+1} = \left(A_n \cup \{n + 1\}\right) \setminus D_{n+1}.
+  \]
+  Hence the nodes of the tree $S_n$ of Remark~\ref{rem:tree} are exactly those of $A_n$.
+\end{theorem}
+\begin{proof}
+  If $k \in D_{n+1}$ then $k > 0$ and $T(k) = n + 1 > n$, and $k \leq T(k) - 3 \leq n$; so $k \in A_n$.
+  For $k \leq n$, the following are equivalent:
+  $k \in A_{n+1}$;
+  $T(k) > n + 1$;
+  $T(k) > n$ and $T(k) \neq n + 1$;
+  $k \in A_n \setminus D_{n+1}$.
+  Finally, $n + 1$ is in $A_{n+1}$ (Lemma~\ref{lem:zero-alive}) and is not in $D_{n+1}$, as $T(n + 1) > n + 1$.
+  The statement about $S_n$ follows by induction on $n$, since $A_0 = \{0\}$.
+\end{proof}
+
+\begin{corollary}[A node's death point never changes]\label{cor:monotone}
+  \leavevmode
+  \begin{enumerate}
+  \item If $k \leq s < b$ and $k \in A_b$, then $k \in A_s$:
+    a node alive after $b$ has been alive ever since it was created.
+  \item If $k \leq m$ and $k \notin A_m$, then $k \notin A_{m'}$ for every $m' > m$:
+    a node that has died stays dead.
+  \end{enumerate}
+\end{corollary}
+\begin{proof}
+  For $k \leq m$, $k \in A_m$ exactly when $T(k) > m$, and $T(k)$ does not depend on $m$.
+  In (1), $T(k) > b > s$.
+  In (2), $T(k) \leq m < m'$.
+\end{proof}
+
+\begin{theorem}[Pruned nodes are not on the Fenwick path]\label{thm:no-path-prune}
+  For $n \geq 1$, $D_n$ contains no node of $\Path(n)$ or of $\Path(n - 1)$.
+  Indeed $D_n \cap A_n = \emptyset$.
+\end{theorem}
+\begin{proof}
+  If $k \in D_n$ then $T(k) = n$ is not greater than $n$, so $k \notin A_n$;
+  and both paths lie in $A_n$, by Corollary~\ref{cor:path-alive}.
+\end{proof}
+
+\begin{corollary}[Pruning is safe before or after the creation of a node]\label{cor:safe-prune}
+  Let $n \geq 1$.
+  Whether $D_n$ is removed just before or just after node $n$ is created,
+  nodes $n$ and $n - 1$ and every other node of $A_n$ remain restorable.
+\end{corollary}
+\begin{proof}
+  By Theorem~\ref{thm:closure} the path of every node of $A_n$ lies in $A_n$,
+  which is disjoint from $D_n$ (Theorem~\ref{thm:no-path-prune});
+  and the creation of node $n$ needs only the nodes of $\Path(n)$.
+\end{proof}
+
+\begin{lemma}[Paths of consecutive nodes]\label{lem:nesting}
+  For $n \geq 1$,
+  \[
+  \Path(n) \setminus \{n\} \subseteq \Path(n - 1).
+  \]
+\end{lemma}
+\begin{proof}
+  As $\Path(n) \setminus \{n\} = \Path(P(n))$, it suffices to show that $P(n)$ is on the path of $n - 1$,
+  which then continues from $P(n)$ along $\Path(P(n))$.
+  Let $\LSB(n) = 2^\ell$. Then
+  \[
+  n - 1 = P(n) + (2^\ell - 1) = P(n) + \sum_{i = 0}^{\ell - 1} 2^i,
+  \]
+  and every set bit of $P(n)$ is at a position above $\ell$ (Lemma~\ref{lem:expansion}).
+  So the set bits of $n - 1$ are those of $P(n)$ together with the $\ell$ bits below position $\ell$.
+  If $\ell = 0$, then $n - 1$ is $P(n)$ itself.
+  Otherwise $n - 1 > 0$ and, by Lemma~\ref{lem:expansion} again,
+  clearing its lowest $\ell$ set bits gives $P^{(\ell)}(n - 1) = P(n)$.
+\end{proof}
+
+\begin{remark}[An alive set cannot be assembled later]\label{rem:intermediate}
+  An alive set cannot, in general, be assembled from a later one:
+  if $c < n$, nodes of $A_c$ may have died by $n$.
+  For example, the ten nodes
+  7680, 7936, 8064, 8128, 8160, 8176, 8184, 8188, 8190 and 8191
+  are in $A_{8192}$ and not in $A_{10000}$.
+  The first nine are $8192 - 2^i$ for $i = 9, 8, \ldots, 1$, with $T(8192 - 2^i) = 8192 + 2^{i+1} \leq 9216$;
+  and $T(8191) = 8194$.
+\end{remark}
+
+\section{The structure of the alive set}\label{sec:structure}
+
+This section gives the alive set explicitly, in terms of the bits of $n$,
+and derives from that form its size, the length of its paths and the spacing of its nodes.
+
+For $n \geq 1$ and $e \geq 0$ let $Q_e = \lfloor n / 2^e \rfloor$,
+the number formed by the bits of $n$ at positions $e$ and above.
+Then
+\begin{equation}\label{eq:Q}
+  Q_e = 2Q_{e+1} + \beta_e,
+\end{equation}
+where $\beta_e$ is bit $e$ of $n$, so that bit $e$ is set exactly when $Q_e$ is odd.
+Moreover $Q_e \geq 1$ exactly when $e \leq L$, and $Q_L = 1$.
+
+\begin{theorem}[Explicit form of the alive set]\label{thm:structure}
+  Let $n \geq 1$. For $0 \leq e \leq L$ define
+  \begin{align*}
+    X_e &= Q_e\cdot 2^e &&\text{if bit $e$ of $n$ is set,}\\
+    Y_e &= (Q_e - 2)2^e &&\text{if bit $e$ of $n$ is set and $e < L$,}\\
+    Z_e &= (Q_e - 1)2^e &&\text{if bit $e$ of $n$ is clear.}
+  \end{align*}
+  Then $A_n$ consists of $0$ and of these nodes, which are distinct and non-zero;
+  each of $X_e$, $Y_e$ and $Z_e$ has $\LSB$ equal to $2^e$;
+  and the nodes $X_e$, together with 0, are the nodes of $\Path(n)$.
+\end{theorem}
+\begin{proof}
+  Fix $e \geq 0$, and consider the nodes $k \in A_n$ with $\LSB(k) = 2^e$.
+  By Lemma~\ref{lem:lsb}(1) they are the numbers $k = a\cdot 2^e$ with $a$ odd and positive,
+  $k \leq n$ and $T(k) = (a + 3)2^e > n$.
+  The first inequality holds exactly when $a \leq Q_e$, and the second exactly when $a + 3 > Q_e$.
+  So $a$ is an odd, positive member of $\{Q_e - 2,\ Q_e - 1,\ Q_e\}$.
+
+  If $Q_e$ is odd, then $a = Q_e$, which gives $X_e$,
+  or $a = Q_e - 2$, which is positive exactly when $Q_e \geq 3$, that is, when $e < L$,
+  and then gives $Y_e$.
+  If $Q_e$ is even and positive, then $a = Q_e - 1$, which gives $Z_e$;
+  here $e < L$, because $Q_L = 1$.
+  If $Q_e = 0$, that is, if $e > L$, there is no such $a$.
+
+  Every $k > 0$ has exactly one $\LSB$,
+  so these nodes, over all $e$, are the non-zero members of $A_n$, each listed once;
+  and $0 \in A_n$.
+  Finally, $X_e$ is $n$ with its bits below position $e$ cleared, for each set bit $e$:
+  by Lemma~\ref{lem:expansion}, these are the non-zero nodes of $\Path(n)$.
+\end{proof}
+
+\begin{corollary}[Size of the alive set]\label{cor:size}
+  For $n \geq 1$,
+  \[
+  |A_n| = \lfloor \log_2 n \rfloor + 1 + \pc(n) \leq 2\left(\lfloor \log_2 n \rfloor + 1\right).
+  \]
+  That is, $A_n$ has at most twice as many nodes as $n$ has binary digits,
+  and $|A_n| = O(\log n)$.
+\end{corollary}
+\begin{proof}
+  Of the $L + 1$ bit positions $0, \ldots, L$ of $n$, $\pc(n)$ are set and $L + 1 - \pc(n)$ are clear.
+  By Theorem~\ref{thm:structure}, $A_n$ consists of node $0$, $\pc(n)$ nodes $X_e$,
+  $\pc(n) - 1$ nodes $Y_e$ (bit $L$ is set, and there is no $Y_L$) and $L + 1 - \pc(n)$ nodes $Z_e$.
+  The inequality is $\pc(n) \leq L + 1$.
+\end{proof}
+
+\begin{remark}[The bound and the depth of the tree]\label{rem:depth}
+  The bound of Corollary~\ref{cor:size} is in terms of the number of binary digits of $n$, which is $L + 1$.
+  That number is at most the depth, counted in nodes, of the unpruned Fenwick tree on the nodes $0, \ldots, n$:
+  the tree contains $\Path(2^L - 1)$, which has length $L$ and so $L + 1$ nodes.
+  So $A_n$ has at most twice as many nodes as the unpruned tree is deep.
+  The same is not true of the depth of the pruned tree $S_n$ itself:
+  $A_{37} = \{0, 16, 24, 28, 32, 34, 35, 36, 37\}$ has 9 nodes,
+  while the longest paths in $S_{37}$, such as $\Path(37) = \{37, 36, 32, 0\}$, have 4.
+\end{remark}
+
+\begin{theorem}[Logarithmic path length]\label{thm:depth}
+  For $n \geq 1$, the Fenwick path of $n$ has length $\pc(n) \leq \lfloor \log_2 n \rfloor + 1$,
+  and all of it is in $A_n$.
+  So restoring node $n$ takes $n$ itself and at most $\lfloor \log_2 n \rfloor + 1$ further nodes, all of them present;
+  and the same bound holds for restoring any node of $A_n$.
+\end{theorem}
+\begin{proof}
+  The first statement follows from Lemma~\ref{lem:expansion} and Corollary~\ref{cor:path-alive}.
+  For $k \in A_n$ with $k \geq 1$, the path of $k$ has length
+  $\pc(k) \leq \lfloor \log_2 k \rfloor + 1 \leq \lfloor \log_2 n \rfloor + 1$,
+  and it is present by Theorem~\ref{thm:closure}.
+\end{proof}
+
+\begin{theorem}[Spacing]\label{thm:spacing}
+  Let $n \geq 1$, and take the nodes of $A_n$ in decreasing order, from $n$ down to $0$.
+  The differences between consecutive nodes are, first, $1$;
+  and then, for $e = 0, 1, \ldots, L - 1$ in turn,
+  $2^e$ once if bit $e$ of $n$ is clear, and twice if it is set.
+  So the spacing grows geometrically with the distance from $n$:
+  it never shrinks, and whenever it grows, it doubles.
+\end{theorem}
+\begin{proof}
+  For $0 \leq e \leq L$ let $b_e = (Q_e - 1)2^e$, so that $b_0 = n - 1$ and $b_L = 0$.
+  Each $b_e$ is in $A_n$:
+  if bit $e$ is clear it is $Z_e$,
+  and if bit $e$ is set it is $P(X_e)$, a node of $\Path(n)$ (Theorem~\ref{thm:structure}).
+
+  For $e < L$, by~\eqref{eq:Q},
+  \[
+  b_e - b_{e+1} = \left((2Q_{e+1} + \beta_e - 1) - 2(Q_{e+1} - 1)\right)2^e = (1 + \beta_e)2^e.
+  \]
+  If bit $e$ is clear, this difference is $2^e$.
+  If it is set, the difference is $2\cdot 2^e$,
+  and $Y_e = (Q_e - 2)2^e = b_e - 2^e$, which is also in $A_n$, lies half-way between $b_e$ and $b_{e+1}$.
+
+  So $n$, the nodes $b_e$ and the nodes $Y_e$, taken in decreasing order, are spaced as stated.
+  These are $1 + (L + 1) + (\pc(n) - 1)$ distinct nodes of $A_n$,
+  which by Corollary~\ref{cor:size} is all of them.
+\end{proof}
+
+For example, $37 = 100101_2$,
+and the differences between the nodes of $A_{37}$, which Remark~\ref{rem:depth} lists,
+are $1$; $1, 1$; $2$; $4, 4$; $8$; $16$.
+
+\begin{theorem}[Node distribution]\label{thm:geom}
+  For all $n \geq 1$ and $1 \leq d \leq n$, there is a $k \in A_n$ such that
+  \[
+  n - d \leq k \leq n - \lfloor d/2 \rfloor.
+  \]
+  So however far back one looks from the newest node,
+  a node survives within a factor of two of that distance.
+\end{theorem}
+\begin{proof}
+  If $d = 1$, take $k = n$ (Lemma~\ref{lem:zero-alive}).
+
+  Let $d \geq 2$, let $j = \lfloor \log_2 d \rfloor \geq 1$, so that $2^j \leq d < 2^{j+1}$, and let $s = 2^{j-1}$.
+  The interval $I = [n - d,\ n - \lfloor d/2 \rfloor]$ contains
+  $d - \lfloor d/2 \rfloor + 1 = \lceil d/2 \rceil + 1 \geq s + 1$ consecutive integers,
+  and so a multiple of $s$.
+  Let $k$ be the greatest multiple of $s$ that is at most $n - \lfloor d/2 \rfloor$.
+  Then $k \in I$, so that $0 \leq n - d \leq k \leq n$, and
+  \[
+  k > n - \lfloor d/2 \rfloor - s.
+  \]
+  If $k = 0$ then $k \in A_n$.
+  Otherwise $\LSB(k) \geq s$ by Lemma~\ref{lem:lsb}(4), and, since $\lfloor d/2 \rfloor < 2^j = 2s$,
+  \[
+  T(k) \geq k + 3s > n - \lfloor d/2 \rfloor + 2s > n,
+  \]
+  so that $k \in A_n$.
+\end{proof}
+
+\section{The function \texttt{alive\_after}}\label{sec:alive-after}
+
+The function \verb|alive_after(n, falive)|, stripped of its assertions and comments,
+and with its variables \verb|node| and \verb|uint_2powm| written \verb|n| and \verb|u|,
+is the following loop.
+\begin{verbatim}
+    u = 1; cur = n;
+    while (1) {
+        if (n - cur >= (u >> 1) + (u >> 2)) {
+            candidate = cur + (u >> 2);
+            if (candidate != cur) falive(candidate);
+        }
+        falive(cur);
+        if (cur == 0) break;
+        cur = (cur - 1) & ~(u - 1);
+        u <<= 1;
+    }
+\end{verbatim}
+Number the iterations of the loop $i = 0, 1, 2, \ldots$,
+and let $c_i$ be the value of \verb|cur| during iteration $i$;
+the value of \verb|u| is then $2^i$.
+
+\begin{lemma}[The values of \texttt{cur}]\label{lem:cur}
+  Let $n \geq 1$. The loop stops in iteration $L + 1$,
+  and the values of \verb|cur| are $c_0 = n$ and
+  \[
+  c_i = (Q_{i-1} - 1)2^{i-1} \qquad\text{for } 1 \leq i \leq L + 1.
+  \]
+\end{lemma}
+\begin{proof}
+  For $x > 0$ and $\mathtt{u} = 2^i$, the expression \verb|(x - 1) & ~(u - 1)|
+  is $x - 1$ with its lowest $i$ bits cleared, which is $2^i \lfloor (x - 1)/2^i \rfloor$.
+  So the assignment that ends iteration $i$, which is reached only if $c_i > 0$, gives
+  \[
+  c_{i+1} = 2^i \lfloor (c_i - 1)/2^i \rfloor.
+  \]
+  In particular $c_1 = c_0 - 1 = n - 1 = (Q_0 - 1)2^0$, as $c_0 = n > 0$.
+
+  Suppose that $1 \leq i \leq L$ and $c_i = (Q_{i-1} - 1)2^{i-1}$.
+  As $i - 1 < L$, $Q_{i-1} \geq 2$, so that $c_i > 0$ and the loop continues.
+  By~\eqref{eq:Q}, $Q_{i-1} = 2Q_i + \beta_{i-1}$.
+  If bit $i - 1$ of $n$ is set, $c_i - 1 = Q_i 2^i - 1 = (Q_i - 1)2^i + (2^i - 1)$.
+  If it is clear, $c_i - 1 = (2Q_i - 1)2^{i-1} - 1 = (Q_i - 1)2^i + (2^{i-1} - 1)$.
+  In both cases $c_{i+1} = (Q_i - 1)2^i$.
+
+  By induction, the formula holds for every $i$ from $1$ to $L + 1$.
+  In particular $c_{L+1} = (Q_L - 1)2^L = 0$, so the loop stops in iteration $L + 1$,
+  and not before, as $c_i > 0$ for $i \leq L$.
+\end{proof}
+
+\begin{theorem}[Correctness of \texttt{alive\_after}]\label{thm:alive-after}
+  \verb|alive_after(n, falive)| calls \verb|falive| exactly once on each element of $A_n$,
+  in strictly decreasing order.
+\end{theorem}
+\begin{proof}
+  If $n = 0$, then in iteration 0 both \verb|cur| and \verb|candidate| are 0:
+  the loop calls \verb|falive(0)| once and stops, and $A_0 = \{0\}$.
+  Let $n \geq 1$.
+
+  \emph{The calls on} \verb|cur|.
+  By Lemma~\ref{lem:cur} these are on $c_0 = n$ and on $c_{e+1} = (Q_e - 1)2^e$ for $0 \leq e \leq L$.
+  In the notation of Theorem~\ref{thm:structure}:
+  if bit $e$ of $n$ is clear, $c_{e+1} = Z_e$;
+  and if bit $e$ is set, $c_{e+1} = X_e - 2^e = P(X_e)$, because $\LSB(X_e) = 2^e$.
+  The nodes $X_e$ are the non-zero nodes of $\Path(n)$, and the one with the least $e$ is $n$ itself.
+  So $n$ and the nodes $P(X_e)$ are exactly the nodes of $\Path(n)$, each occurring once:
+  the nodes $X_e$, and $0$.
+
+  \emph{The calls on} \verb|candidate|.
+  In iterations 0 and 1, \verb|u >> 2| is 0, so \verb|candidate| equals \verb|cur| and no call is made.
+  In iteration $i$, for $2 \leq i \leq L + 1$, \verb|candidate| is $c_i + 2^{i-2}$, which is not $c_i$,
+  and the call is made exactly when
+  \[
+  n - c_i \geq 2^{i-1} + 2^{i-2}.
+  \]
+  Write $n = Q_{i-1}2^{i-1} + \rho$ with $0 \leq \rho < 2^{i-1}$.
+  Then $n - c_i = \rho + 2^{i-1}$, so the condition is that $\rho \geq 2^{i-2}$,
+  that is, that bit $i - 2$ of $n$ is set.
+  In that case $Q_{i-2} = 2Q_{i-1} + 1$ by~\eqref{eq:Q}, and
+  \[
+  \mathtt{candidate} = (Q_{i-1} - 1)2^{i-1} + 2^{i-2} = (2Q_{i-1} - 1)2^{i-2} = (Q_{i-2} - 2)2^{i-2} = Y_{i-2}.
+  \]
+  So, with $e = i - 2$, the calls on \verb|candidate| are on exactly the nodes $Y_e$,
+  for the set bits $e$ of $n$ with $0 \leq e \leq L - 1$.
+
+  Together, the calls are on $0$ and on every $X_e$, $Y_e$ and $Z_e$, once each:
+  by Theorem~\ref{thm:structure}, on each element of $A_n$ exactly once.
+
+  \emph{The order.}
+  The calls on \verb|cur| decrease, as $c_{i+1} \leq c_i - 1$.
+  A call on \verb|candidate|, in iteration $i \geq 2$, is made between the calls on $c_{i-1}$ and on $c_i$,
+  and its node lies between theirs:
+  it exceeds $c_i$, and
+  \[
+  \mathtt{candidate} = (Q_{i-2} - 2)2^{i-2} < (Q_{i-2} - 1)2^{i-2} = c_{i-1}. \qedhere
+  \]
+\end{proof}
+
+\section{Time of demise}\label{sec:demise}
+
+The function \verb|time_of_demise(n)| computes $T(n)$ (Remark~\ref{rem:code}).
+Its documentation says that node $k > 0$ is alive after node $T(k) - 1$ and not after node $T(k)$,
+and that it is pruned at $T(k)$.
+Indeed, $k \in A_{T(k) - 1}$ and $k \notin A_{T(k)}$ by Definition~\ref{def:alive}, as $k \leq T(k) - 1 < T(k)$;
+and $k \in D_{T(k)}$ by Definition~\ref{def:pruned}.
+The comments of the function make two further claims, about when nodes die and about how long they live.
+
+\begin{proposition}[Nodes die at multiples of twice their LSB]\label{prop:demise}
+  For $q \geq 0$ and $m \geq 1$,
+  \[
+  T\bigl((2q + 1)2^{m-1}\bigr) = (q + 2)2^m.
+  \]
+  So every node $n > 0$ dies at a multiple of $2\cdot\LSB(n)$.
+\end{proposition}
+\begin{proof}
+  Let $n = (2q + 1)2^{m-1}$.
+  By Lemma~\ref{lem:lsb}(1), $\LSB(n) = 2^{m-1}$, and so
+  \[
+  T(n) = (2q + 1)2^{m-1} + 3\cdot 2^{m-1} = (2q + 4)2^{m-1} = (q + 2)2^m.
+  \]
+  Every $n > 0$ is of this form, with $2^m = 2\cdot\LSB(n)$.
+\end{proof}
+
+\begin{proposition}[Distribution of lifetimes]\label{prop:lifetime-dist}
+  Let $d > k \geq 0$.
+  Exactly $2^{d-k-1}$ of the integers $N$ with $0 \leq N < 2^d$ have $\LSB(N) = 2^k$.
+  So if $N$ is uniformly distributed over $\{0, \ldots, 2^d - 1\}$, then
+  \[
+  \Pr\left(\LSB(N) = 2^k\right) = 2^{-(k+1)},
+  \]
+  and this is the probability that the lifetime of node $N$, $3\cdot\LSB(N)$, is $3\cdot 2^k$.
+\end{proposition}
+\begin{proof}
+  By Lemma~\ref{lem:lsb}(2), $\LSB(N) = 2^k$ exactly when $N \equiv 2^k \pmod{2^{k+1}}$;
+  the congruence excludes $N = 0$, which has no $\LSB$.
+  Each residue modulo $2^{k+1}$ occurs $2^d / 2^{k+1}$ times in $\{0, \ldots, 2^d - 1\}$.
+\end{proof}
+
+\begin{corollary}[Lifetimes of the nodes below a power of two]\label{cor:lifetime-dist}
+  For $d \geq 1$, of the nodes below $2^d$,
+  half have lifetime 3, a quarter have lifetime 6, an eighth have lifetime 12, and so on,
+  down to the single node $2^{d-1}$, whose lifetime is $3\cdot 2^{d-1}$.
+\end{corollary}
+
+\section{Pruning}\label{sec:pruning}
+
+The function \verb|prune| enumerates the pruned set.
+The following lemma gives that set in the form in which the function computes it.
+
+\begin{lemma}[Characterisation of the pruned set]\label{lem:prune-char}
+  For $n \geq 1$,
+  \[
+  D_n = \left\{\, n - 3\cdot 2^{m-1} \;\middle|\; m \geq 1,\ 2^m \text{ divides } n,\ n \geq 3\cdot 2^{m-1} \,\right\},
+  \]
+  and distinct $m$ give distinct nodes.
+  If $n = a\cdot 2^t$ with $a$ odd, then $|D_n| = t$ if $a \geq 3$, and $|D_n| = \max(t - 1, 0)$ if $a = 1$.
+\end{lemma}
+\begin{proof}
+  Let $j \in D_n$, and let $\LSB(j) = 2^{m-1}$ with $m \geq 1$.
+  Then $j = (2s + 1)2^{m-1}$ for some $s \geq 0$,
+  and $n = T(j) = (s + 2)2^m$ by Proposition~\ref{prop:demise}.
+  So $2^m$ divides $n$, $j = n - 3\cdot 2^{m-1}$, and $n \geq 3\cdot 2^{m-1}$.
+
+  Conversely, let $m \geq 1$ be such that $2^m$ divides $n$, say $n = q\cdot 2^m$, and $n \geq 3\cdot 2^{m-1}$;
+  and let $j = n - 3\cdot 2^{m-1} = (2q - 3)2^{m-1}$.
+  As $2q \geq 3$, $q \geq 2$, so $2q - 3$ is odd and positive.
+  Hence $j > 0$, $\LSB(j) = 2^{m-1}$ and $T(j) = j + 3\cdot 2^{m-1} = n$: that is, $j \in D_n$.
+
+  The node $n - 3\cdot 2^{m-1}$ decreases strictly as $m$ increases, so distinct $m$ give distinct nodes.
+  Finally, let $n = a\cdot 2^t$ with $a$ odd.
+  Then $2^m$ divides $n$ exactly when $m \leq t$,
+  and for $1 \leq m \leq t$ the condition $n \geq 3\cdot 2^{m-1}$ fails only when $a = 1$ and $m = t$.
+  This gives $|D_n|$.
+\end{proof}
+
+The function \verb|prune(n, fdelete)|, stripped of its assertions and comments,
+and with its variable \verb|node| written \verb|n|, is the following loop.
+\begin{verbatim}
+    for (mask = 1; n & ~mask; mask |= mask << 1) {
+        if (n & mask) break;
+        k = mask + (mask >> 1) + 2;
+        if (n >= k) fdelete(n - k);
+    }
+\end{verbatim}
+
+\begin{theorem}[Correctness of \texttt{prune}]\label{thm:prune}
+  \verb|prune(n, fdelete)| calls \verb|fdelete| exactly once on each element of $D_n$,
+  in strictly decreasing order.
+\end{theorem}
+\begin{proof}
+  Number the iterations of the loop from 1, so that in iteration $m$ the value of \verb|mask| is $2^m - 1$.
+  Iteration $m$ is entered only if \verb|n & ~mask| is non-zero, that is, if $n \geq 2^m$.
+  It breaks out of the loop if \verb|n & mask| is non-zero, that is, if $2^m$ does not divide $n$.
+  Otherwise the value of \verb|k| is
+  \[
+  (2^m - 1) + (2^{m-1} - 1) + 2 = 3\cdot 2^{m-1},
+  \]
+  and \verb|fdelete| is called on $n - 3\cdot 2^{m-1}$ exactly when $n \geq 3\cdot 2^{m-1}$.
+
+  If $n = 0$ the loop is not entered; and $D_0 = \emptyset$.
+  Otherwise let $n = a\cdot 2^t$ with $a$ odd.
+  The powers $2^m$ that divide $n$ are those with $m \leq t$, and each of them satisfies $n \geq 2^m$.
+  So each of the iterations $1, \ldots, t$ reaches the test on \verb|k|,
+  and the loop ends at iteration $t + 1$: by its condition if $a = 1$, and by the \verb|break| otherwise.
+  The calls are therefore on $n - 3\cdot 2^{m-1}$ for exactly those $m \geq 1$
+  for which $2^m$ divides $n$ and $n \geq 3\cdot 2^{m-1}$, in increasing order of $m$:
+  by Lemma~\ref{lem:prune-char}, on each element of $D_n$ once, in decreasing order.
+\end{proof}
+
+\section{Efficiency}\label{sec:efficiency}
+
+This section compares what diffmonger stores and writes with an unbroken linear chain of differences,
+in which every snapshot is stored as the difference from the one before it.
+Node 0, the first snapshot, is stored in full by both, and is left out of every count.
+
+\subsection{Snapshots of equal size}\label{sec:equal}
+
+The documentation makes the comparison under the following model:
+each snapshot after the first adds one unit of new, unique, incompressible data,
+and nothing is ever removed.
+The difference from snapshot $a$ to a later snapshot $b$ then holds $b - a$ units.
+A linear chain stores, and writes, one unit for each snapshot:
+after node $n$ it has written, and holds, $n$ units.
+In diffmonger, node $k > 0$ is the difference from $P(k)$, and holds $k - P(k) = \LSB(k)$ units.
+
+\begin{theorem}[Space]\label{thm:space}
+  For $n \geq 1$, the nodes of $A_n$ other than 0 hold
+  \[
+  \sum_{k \in A_n,\ k > 0} \LSB(k) = n + 2^{\lfloor \log_2 n \rfloor} - 1
+  \]
+  units: at least $\tfrac{3}{2}n - \tfrac12$ and at most $2n - 1$,
+  against the $n$ of a linear chain.
+\end{theorem}
+\begin{proof}
+  By Theorem~\ref{thm:structure} the sum is over the nodes $X_e$, $Y_e$ and $Z_e$,
+  each of which has $\LSB$ equal to $2^e$.
+  The nodes $X_e$ contribute $2^e$ for every set bit $e$ of $n$: $n$ in all.
+  The nodes $Y_e$ contribute $2^e$ for every set bit other than bit $L$: $n - 2^L$ in all.
+  The nodes $Z_e$ contribute $2^e$ for every clear bit below $L$: $(2^L - 1) - (n - 2^L)$ in all.
+  The total is $n + 2^L - 1$, and the bounds follow from $\tfrac{n+1}{2} \leq 2^L \leq n$.
+\end{proof}
+
+\begin{theorem}[Average space]\label{thm:average-space}
+  For $n \geq 1$ let
+  \[
+  r(n) = 1 + \frac{2^{\lfloor \log_2 n \rfloor} - 1}{n}
+  \]
+  be the factor of Theorem~\ref{thm:space}:
+  the units held by the nodes of $A_n$ other than 0, divided by the $n$ of a linear chain.
+  For $L \geq 0$ let $\bar r_L$ be the average of $r(n)$ over $2^L \leq n < 2^{L+1}$,
+  that is, over one doubling of $n$. Then
+  \[
+  1 + \left(1 - 2^{-L}\right)\ln 2 \;\leq\; \bar r_L \;<\; 1 + \ln 2.
+  \]
+  So the average over a doubling is always below $1 + \ln 2 = 1.6931\ldots$, and tends to it as $L \to \infty$;
+  and the same is true of the average over $1 \leq n < 2^t$, as $t \to \infty$.
+\end{theorem}
+\begin{proof}
+  Let $M = 2^L$ and $H = \sum_{n=M}^{2M-1} \tfrac1n$.
+  For $M \leq n < 2M$, $r(n) = 1 + (M - 1)/n$, so
+  \[
+  \bar r_L = 1 + \left(1 - \tfrac1M\right)H.
+  \]
+  As $1/x$ is decreasing, $\tfrac{1}{n+1} < \int_n^{n+1} \tfrac{dx}{x} < \tfrac1n$ for every $n \geq 1$.
+  Summing over $M \leq n < 2M$, where the integrals add up to $\int_M^{2M} \tfrac{dx}{x} = \ln 2$, gives
+  \[
+  H - \tfrac1M + \tfrac{1}{2M} \;<\; \ln 2 \;<\; H .
+  \]
+  The right-hand inequality gives the lower bound on $\bar r_L$.
+  The left-hand one is $H < \ln 2 + \tfrac{1}{2M}$, and so
+  \[
+  \left(1 - \tfrac1M\right)H
+  \;\leq\; \left(1 - \tfrac1M\right)\left(\ln 2 + \tfrac{1}{2M}\right)
+  \;=\; \ln 2 - \tfrac1M\left(\ln 2 - \tfrac12\right) - \tfrac{1}{2M^2}
+  \;<\; \ln 2,
+  \]
+  as $\ln 2 > \tfrac12$.
+
+  The average over $1 \leq n < 2^t$ is the average of $\bar r_0, \ldots, \bar r_{t-1}$
+  with weights $2^L/(2^t - 1)$.
+  So it is below $1 + \ln 2$, and it is at least
+  \[
+  1 + \frac{\ln 2}{2^t - 1}\sum_{L=0}^{t-1} 2^L\left(1 - 2^{-L}\right)
+  = 1 + \left(1 - \frac{t}{2^t - 1}\right)\ln 2,
+  \]
+  which tends to $1 + \ln 2$ as $t \to \infty$.
+\end{proof}
+
+\begin{remark}[Why the average is taken over doublings]\label{rem:average-space}
+  The average is taken over whole doublings because the average of $r(n)$ over $1 \leq n \leq N$
+  has no limit as $N \to \infty$.
+  To see this, let $M = 2^L \leq N < 2M$ and $x = N/M$.
+  By the bounds of Theorem~\ref{thm:average-space},
+  the terms with $n < M$ contribute $M\ln 2 + O(L + 1)$ to $\sum_{n=1}^{N} (r(n) - 1)$,
+  and the others contribute $(M - 1)\sum_{n=M}^{N} \tfrac1n = M\ln x + O(1)$.
+  Dividing by $N = xM$, the average is
+  \[
+  1 + \frac{\ln (2x)}{x} + O\!\left(\frac{L + 1}{2^L}\right).
+  \]
+  On $1 \leq x \leq 2$ the function $\ln(2x)/x$ is $\ln 2$ at both ends,
+  and rises between them to its maximum, $2/e$, at $x = e/2$.
+  So the average over $1 \leq n \leq N$ oscillates for ever between $1 + \ln 2 = 1.6931\ldots$
+  and $1 + 2/e = 1.7357\ldots$
+\end{remark}
+
+Diffmonger removes $D_n$ only after node $n$ has been created, so for a moment it stores more.
+
+\begin{theorem}[Peak space]\label{thm:peak}
+  Let $n \geq 2$.
+  Between the creation of node $n$ and the removal of $D_n$,
+  the nodes present other than 0 hold at most $\tfrac52 n - 2$ units,
+  with equality if and only if $n$ is a power of two.
+  So the space used never exceeds $2.5$ times that of a linear chain, and that factor is approached.
+\end{theorem}
+\begin{proof}
+  The nodes present are those of $A_{n-1} \cup \{n\}$ (Theorem~\ref{thm:evolution}),
+  which hold $(n - 1) + 2^{\lfloor \log_2 (n - 1) \rfloor} - 1 + \LSB(n)$ units by Theorem~\ref{thm:space}.
+  If $n = 2^t$ with $t \geq 1$, then $\lfloor \log_2 (n - 1) \rfloor = t - 1$ and $\LSB(n) = n$,
+  and the total is $n - 2 + \tfrac{n}{2} + n = \tfrac52 n - 2$.
+  Otherwise $\lfloor \log_2 (n - 1) \rfloor = L$, and $\LSB(n) = \LSB(n - 2^L) \leq n - 2^L$, since $n - 2^L > 0$;
+  so the total is at most $2n - 2 < \tfrac52 n - 2$.
+\end{proof}
+
+\begin{theorem}[Write amplification]\label{thm:write}
+  Let $W(n) = \sum_{k=1}^{n} \LSB(k)$ be the number of units written for nodes $1, \ldots, n$.
+  Then, for $n \geq 1$,
+  \[
+  W(n) = \sum_{e = 0}^{L} 2^e \left\lfloor \frac{n + 2^e}{2^{e+1}} \right\rfloor,
+  \qquad
+  \frac{n(L - 1)}{2} < W(n) < \frac{n(L + 3)}{2},
+  \]
+  and $W(2^t) = \left(\tfrac{t}{2} + 1\right)2^t$ for $t \geq 0$.
+  So the write amplification over a linear chain, $W(n)/n$, grows as $\tfrac12\log_2 n$;
+  for $n = 2^{28}$ it is exactly 15.
+\end{theorem}
+\begin{proof}
+  By Lemma~\ref{lem:lsb}(2), the nodes $k$ with $1 \leq k \leq n$ and $\LSB(k) = 2^e$ are
+  the numbers $2^e + j\cdot 2^{e+1}$, for $j \geq 0$, that are at most $n$.
+  If $e \leq L$ there are
+  \[
+  \left\lfloor \frac{n - 2^e}{2^{e+1}} \right\rfloor + 1 = \left\lfloor \frac{n + 2^e}{2^{e+1}} \right\rfloor
+  \]
+  of them, and otherwise there are none.
+  This gives the formula.
+
+  For the bounds, apply $x - 1 < \lfloor x \rfloor \leq x$ to $x = (n + 2^e)/2^{e+1}$:
+  \[
+  \frac{n}{2} - 2^{e-1} \;<\; 2^e\lfloor x \rfloor \;\leq\; \frac{n}{2} + 2^{e-1}.
+  \]
+  As $\sum_{e=0}^{L} 2^{e-1} = 2^L - \tfrac12 \leq n - \tfrac12$, summing over $0 \leq e \leq L$ gives
+  \[
+  \frac{n(L+1)}{2} - n + \frac12 \;<\; W(n) \;\leq\; \frac{n(L+1)}{2} + n - \frac12 ,
+  \]
+  which is within the bounds stated.
+
+  For $n = 2^t$, $\lfloor (2^t + 2^e)/2^{e+1} \rfloor$ is $2^{t-e-1}$ for $e < t$ and $1$ for $e = t$,
+  so $W(2^t) = t\cdot 2^{t-1} + 2^t$.
+\end{proof}
+
+\subsection{Snapshots of any size}\label{sec:any}
+
+In the model of Section~\ref{sec:equal}, every snapshot adds the same amount of data, and no data is ever removed.
+This section assumes much less:
+only an inequality between the sizes of the differences produced by the backend,
+that is, by the storage system (ZFS, for example) whose snapshots diffmonger keeps.
+
+\begin{definition}[Size of a difference]\label{def:delta}
+  For snapshots $a < b$, $\delta(a, b) \geq 0$ is the size of the difference from snapshot $a$ to snapshot $b$,
+  as it is stored.
+  For $i \geq 1$, $w_i = \delta(i - 1, i)$ is the size of the difference between consecutive snapshots.
+\end{definition}
+
+A linear chain stores, and writes, the differences between consecutive snapshots:
+after node $n$ it has written, and holds, $\sum_{i=1}^{n} w_i$.
+In diffmonger, node $k > 0$ is the difference from $P(k)$, of size $\delta(P(k), k)$.
+
+\begin{assumption}[Triangle inequality]\label{ass:triangle}
+  For all snapshots $a < b < c$,
+  \[
+  \delta(a, c) \leq \delta(a, b) + \delta(b, c).
+  \]
+  That is, a difference that skips a snapshot is never larger than
+  the two differences that pass through it, taken together.
+\end{assumption}
+
+This is an assumption about the backend, which this paper does not prove:
+the results of this section are proved only for a backend whose differences satisfy it.
+It holds with equality when data is only ever added, and never modified or removed:
+$\delta(a, b)$ is then the amount added after $a$, up to $b$.
+I call that case \emph{additive}.
+
+\begin{lemma}[Subadditivity]\label{lem:subadditive}
+  Under Assumption~\ref{ass:triangle}, for all $a < b$,
+  \[
+  \delta(a, b) \leq \sum_{i = a + 1}^{b} w_i,
+  \]
+  with equality in the additive case.
+\end{lemma}
+\begin{proof}
+  By induction on $b - a$. If $b = a + 1$, both sides are $w_b$.
+  Otherwise
+  \[
+  \delta(a, b) \leq \delta(a, b - 1) + \delta(b - 1, b) \leq \sum_{i = a + 1}^{b - 1} w_i + w_b,
+  \]
+  and both inequalities are equalities in the additive case.
+\end{proof}
+
+So node $k > 0$ is no larger than $\sum_{i = P(k) + 1}^{k} w_i$.
+Node $k$ is said to \emph{cover} the indices $i$ with $P(k) < i \leq k$,
+that is, those of the interval $(P(k), k]$.
+
+\begin{lemma}[Each index is covered at most twice]\label{lem:cover}
+  Let $n \geq 1$ and $1 \leq i \leq n$.
+  Exactly one node of $\Path(n)$ covers $i$,
+  and at most one other node of $A_n$ does.
+\end{lemma}
+\begin{proof}
+  Let $n = p_0 > p_1 > \cdots > p_r = 0$ be the nodes of $\Path(n)$, so that $p_{j+1} = P(p_j)$.
+  The intervals $(p_{j+1}, p_j]$, for $0 \leq j < r$, partition $(0, n]$, so exactly one of them contains $i$.
+
+  By Theorem~\ref{thm:structure}, the other nodes of $A_n$ are the nodes $Y_e$ and $Z_e$:
+  one for each $e$ with $0 \leq e < L$, with $\LSB$ equal to $2^e$.
+  By~\eqref{eq:Q}, if bit $e$ of $n$ is set the node is $Y_e = (Q_e - 2)2^e = (2Q_{e+1} - 1)2^e$,
+  and if bit $e$ is clear it is $Z_e = (Q_e - 1)2^e = (2Q_{e+1} - 1)2^e$, the same expression.
+  In both cases the node covers the interval
+  \[
+  J_e = (\lambda_e,\ \lambda_e + 2^e], \qquad\text{where } \lambda_e = (Q_{e+1} - 1)2^{e+1}.
+  \]
+  If $e + 1 < L$, then $Q_{e+1} \geq 2Q_{e+2}$ by~\eqref{eq:Q}, and so
+  \[
+  \lambda_e \geq (2Q_{e+2} - 1)2^{e+1} = \lambda_{e+1} + 2^{e+1},
+  \]
+  which is the upper end of $J_{e+1}$: the interval $J_e$ lies wholly above $J_{e+1}$.
+  So the intervals $J_e$ are pairwise disjoint, and at most one of them contains $i$.
+\end{proof}
+
+\begin{theorem}[Space, for snapshots of any size]\label{thm:space-any}
+  Suppose that Assumption~\ref{ass:triangle} holds, and let $n \geq 1$.
+  The nodes of $A_n$ other than 0 hold at most twice what a linear chain holds:
+  \[
+  \sum_{k \in A_n,\ k > 0} \delta(P(k), k) \;\leq\; 2\sum_{i=1}^{n} w_i .
+  \]
+  If $n \geq 2$, then between the creation of node $n$ and the removal of $D_n$
+  the nodes present other than 0 hold at most three times what a linear chain holds, $3\sum_{i=1}^{n} w_i$.
+
+  In the additive case a linear chain is optimal,
+  the nodes of $A_n$ other than 0 hold at least $\sum_{i=1}^{n} w_i$,
+  and both factors, 2 and 3, are attained.
+\end{theorem}
+\begin{proof}
+  By Lemma~\ref{lem:subadditive},
+  \[
+  \sum_{k \in A_n,\ k > 0} \delta(P(k), k)
+  \leq \sum_{k \in A_n,\ k > 0}\ \sum_{i = P(k) + 1}^{k} w_i
+  = \sum_{i=1}^{n} \nu_i w_i,
+  \]
+  where $\nu_i$ is the number of nodes of $A_n$ that cover $i$;
+  and $1 \leq \nu_i \leq 2$ by Lemma~\ref{lem:cover}.
+  This is the first statement.
+  For the second, the nodes present are those of $A_{n-1} \cup \{n\}$ (Theorem~\ref{thm:evolution}):
+  an index $i \leq n - 1$ is covered at most twice by nodes of $A_{n-1}$ and at most once more by node $n$,
+  and the index $n$ is covered by node $n$ alone.
+
+  In the additive case the inequality displayed above is an equality,
+  which with $\nu_i \geq 1$ gives the lower bound.
+  A linear chain is then optimal:
+  the data added by distinct snapshots are distinct, and all of them are part of snapshot $n$,
+  so whatever can restore snapshot $n$ holds at least $\sum_{i=1}^{n} w_i$ besides node 0.
+
+  To see that the factors are attained, let $w_1 > 0$ and $w_i = 0$ for $i > 1$ in the additive case,
+  so that $\delta(a, b)$ is $w_1$ if $a = 0$ and $0$ otherwise.
+  Then $A_2 = \{0, 1, 2\}$, in which nodes 1 and 2 each hold $w_1$;
+  and $A_3 \cup \{4\} = \{0, 1, 2, 3, 4\}$, in which nodes 1, 2 and 4 each hold $w_1$.
+\end{proof}
+
+\begin{theorem}[Writes, for snapshots of any size]\label{thm:write-any}
+  Suppose that Assumption~\ref{ass:triangle} holds, and let $n \geq 1$.
+  What is written for nodes $1, \ldots, n$ is at most $\lfloor \log_2 n \rfloor + 1$ times
+  what a linear chain writes:
+  \[
+  \sum_{k=1}^{n} \delta(P(k), k) \;\leq\; \left(\lfloor \log_2 n \rfloor + 1\right)\sum_{i=1}^{n} w_i .
+  \]
+  In the additive case the factor is attained.
+\end{theorem}
+\begin{proof}
+  By Lemma~\ref{lem:subadditive}, the left-hand side is at most $\sum_{i=1}^{n} \nu'_i w_i$,
+  where $\nu'_i$ is the number of nodes $k$ with $1 \leq k \leq n$ that cover $i$.
+  For each $e$, the nodes with $\LSB$ equal to $2^e$ are the odd multiples of $2^e$,
+  whose intervals $(k - 2^e, k]$ are pairwise disjoint,
+  so at most one of them covers $i$;
+  and a node $k \leq n$ has $\LSB(k) = 2^e$ only for $e \leq L$.
+  Hence $\nu'_i \leq L + 1$.
+
+  The factor is attained with the sizes of the previous proof:
+  each of the nodes $2^e$, for $0 \leq e \leq L$, is the difference from node 0, and has size $w_1$.
+\end{proof}
+
+\begin{remark}[The two models compared]\label{rem:models}
+  The additive case with every $w_i = 1$ is the model of Section~\ref{sec:equal}.
+  The smaller factors found there (below $2$, below $\tfrac52$, and about $\tfrac12\log_2 n$)
+  are the averages over $i$ of the counts $\nu_i$ and $\nu'_i$,
+  which are bounded here by their greatest possible values.
+  Outside the additive case a linear chain is not optimal,
+  and the inequality of Lemma~\ref{lem:subadditive} may be strict:
+  a difference between distant snapshots omits what was added and then removed between them,
+  which a chain holds.
+\end{remark}
+
+\clearpage
+\section{Summary}\label{sec:summary}
+
+Table~\ref{tab:summary} lists each claim that this paper proves, with the result that proves it.
+
+{\small
+\begin{longtable}{@{}>{\raggedright\hangindent=1em\hangafter=1\arraybackslash}p{0.70\textwidth}l@{}}
+\caption{The claims proved, and the results that prove them.}\label{tab:summary}\\
+\toprule
+Claim & Proved by \\
+\midrule
+\endfirsthead
+\toprule
+Claim & Proved by \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\multicolumn{2}{@{}l}{\emph{\texttt{design/design.md}, section 1, ``Properties of the tree''}} \\
+\addlinespace
+1. \texttt{prune(n)} contains no node of the Fenwick path of $n$ or of $n - 1$ & Theorem~\ref{thm:no-path-prune} \\
+2. The path of $n$, without $n$ itself, is contained in the path of $n - 1$ & Lemma~\ref{lem:nesting} \\
+3. The alive set contains the path of each of its nodes & Theorem~\ref{thm:closure} \\
+4. A node alive after $b$ was alive after every earlier $s$ & Corollary~\ref{cor:monotone}(1) \\
+5. A node that has died stays dead & Corollary~\ref{cor:monotone}(2) \\
+6. The example of an alive set that cannot be assembled later & Remark~\ref{rem:intermediate} \\
+7. The alive set has at most twice as many nodes as $n$ has binary digits & Corollary~\ref{cor:size} \\
+8. Node distribution & Theorem~\ref{thm:geom} \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{The invariants and figures of the documentation}} \\
+\addlinespace
+Lifetime invariant: a path of $O(\log n)$ nodes from the newest node to the root & Theorem~\ref{thm:depth} \\
+Repository size invariant: $O(\log n)$ snapshots stored & Corollary~\ref{cor:size} \\
+Node distribution invariant & Theorem~\ref{thm:geom} \\
+The alive set $A_n$ is what the dynamics of the tree leave & Theorem~\ref{thm:evolution} \\
+At most twice as many nodes are stored as the unpruned tree is deep & Remark~\ref{rem:depth} \\
+The spacing between stored nodes grows geometrically with the distance from the newest & Theorem~\ref{thm:spacing} \\
+Space: below 2 times a linear chain's after pruning, and below 2.5 times before it & Theorems~\ref{thm:space}, \ref{thm:peak} \\
+Space: $1 + \ln 2$ times a linear chain's on average & Theorem~\ref{thm:average-space} \\
+Write amplification: logarithmic, and 15 at $2^{28}$ snapshots & Theorem~\ref{thm:write} \\
+For differences of any size that satisfy the triangle inequality (an assumption):
+factors 2, 3 and $\lfloor\log_2 n\rfloor + 1$ & Theorems~\ref{thm:space-any}, \ref{thm:write-any} \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{The functions of \texttt{src/diffmonger.hpp}}} \\
+\addlinespace
+\texttt{fenwick\_parent(n)} is $P(n)$ & Remark~\ref{rem:code} \\
+\texttt{fenwick\_path\_exc\_root(n)} and \texttt{fenwick\_path\_inc\_root(n)} give $\Path(n)$ & Remark~\ref{rem:code} \\
+\texttt{time\_of\_demise(n)} is $T(n)$ & Remark~\ref{rem:code} \\
+\texttt{alive\_after(n)} gives $A_n$, in decreasing order & Theorem~\ref{thm:alive-after} \\
+\texttt{prune(n)} gives $D_n$, in decreasing order & Theorem~\ref{thm:prune} \\
+\texttt{time\_of\_demise}: a node dies at a multiple of twice its LSB & Proposition~\ref{prop:demise} \\
+\texttt{time\_of\_demise}: the distribution of lifetimes & Proposition~\ref{prop:lifetime-dist} \\
+Pruning just before or just after a node is created is safe & Corollary~\ref{cor:safe-prune} \\
+\end{longtable}
+}
+
+\section{Related work}\label{sec:related}
+
+The tree of this paper is defined by two rules:
+one says from which earlier snapshot each difference is taken,
+and the other says which snapshots are kept.
+This section describes, in the notation of this paper, where each rule has appeared before,
+and how diffmonger's tree relates to that earlier work.
+
+\subsection{Fenwick trees}
+
+Fenwick's binary indexed tree~\cite{fenwick} maintains the prefix sums $w_1 + \cdots + w_n$ of an array
+as its entries change.
+Entry $k$ of the tree holds the sum of the $w_i$ with $P(k) < i \leq k$,
+and the sum up to $n$ is found by adding the entries at the nodes of $\Path(n)$ other than 0.
+In the additive case of Section~\ref{sec:any} this is exactly the unpruned tree of this paper:
+node $k$ holds the data added over the indices that it covers,
+and restoring node $n$ is the query for the sum up to $n$.
+A Fenwick tree keeps all of its entries, and nothing in it corresponds to pruning.
+
+\subsection{Skip-deltas}
+
+A version control system must choose, for each revision of a file,
+the revision from which it is stored as a difference.
+Hudson proposed \emph{skip-deltas} for Subversion in 2002~\cite{hudson-list, hudson-notes},
+in a form that stores each revision as a delta against a later one.
+The form used by Subversion's FSFS back end~\cite{svn-skip-deltas}
+stores each revision as a delta against an earlier one:
+if the revisions of a file are counted from 0,
+the delta base of revision $N$ is the revision whose number is $N$ with its rightmost 1 bit cleared,
+which is $P(N)$.
+So the history of a file in FSFS is the unpruned tree of this paper,
+and the bound of Theorem~\ref{thm:depth} on the number of nodes needed to restore a node
+is the observation of~\cite{svn-skip-deltas} that a logarithmic number of deltas suffices to reconstruct any revision.
+
+The same note estimates the cost in space as a factor of $O(\lg N)$ in the worst case.
+As nothing is pruned there, what FSFS stores is what diffmonger writes,
+and Theorems~\ref{thm:write} and~\ref{thm:write-any} make the factor exact:
+it is about $\tfrac12\log_2 n$ in the model of Section~\ref{sec:equal},
+and at most $\lfloor \log_2 n \rfloor + 1$ under Assumption~\ref{ass:triangle}, a bound that is attained.
+The name refers to skip lists~\cite{pugh}, which the note says skip-deltas resemble only loosely.
+A version control system keeps every revision, so skip-deltas have no pruning.
+
+\subsection{Dump levels}
+
+The \texttt{dump} program of UNIX~\cite{dump-v7} gives each dump of a file system a level from 0 to 9.
+A dump copies the files changed since the latest dump of a lower level, and a dump of level 0 copies every file.
+Levels thus describe a tree of differences, in which the parent of a dump is the latest dump of a lower level.
+Suppose that dump 0 were given level 0, and the dump numbered $n > 0$ a level that decreases as $\LSB(n)$ increases.
+Its parent would then be $P(n)$,
+because every number strictly between $P(n)$ and $n$ has a smaller $\LSB$ than $n$ has,
+and $P(n)$ is 0 or has a greater one:
+the tree would be the unpruned tree of this paper.
+
+But there are only ten levels, and the manuals recommend other sequences.
+The Seventh Edition manual~\cite{dump-v7} keeps every periodic dump at level 9,
+so that each depends only on the latest dump of level 0 or 1.
+The BSD manual~\cite{dump-bsd} gives the daily dumps the levels $3, 2, 5, 4, 7, 6, 9, 8, 9, 9, \ldots$,
+which it calls a modified Tower of Hanoi sequence,
+and restarts the sequence each week from a dump of level 1,
+and every month or two from a dump of level 0.
+Under that sequence the number of dumps that a restore needs grows by one every two days.
+Both schedules are hierarchies of chains, in which each chain is periodically restarted from a fuller dump;
+the tree of this paper has a single full snapshot, at its root.
+
+\subsection{The Tower of Hanoi rotation}
+
+The Seventh Edition manual~\cite{dump-v7} also says which tape each periodic dump should be written to:
+tape 1 every other time, tape 2 every fourth time, tape 3 every eighth, and so on,
+a progression that it says is sometimes called the Tower of Hanoi.
+In the notation of this paper, and given enough tapes,
+the $n$th dump goes to the tape numbered $1 + \log_2 \LSB(n)$, and is overwritten by dump $n + 2\cdot\LSB(n)$.
+This is a pruning schedule of the same form as diffmonger's,
+with a lifetime of $2\cdot\LSB(n)$ in place of $3\cdot\LSB(n)$:
+it keeps the newest dump for each value of the $\LSB$,
+where diffmonger keeps the newest one or two nodes (Theorem~\ref{thm:structure}).
+
+In the manual, each of these dumps is of level 9 and does not depend on any of the others,
+so any of them may be overwritten.
+Acronis Backup \& Recovery~\cite{acronis} applies the rotation to backups that do depend on one another:
+those of the lowest level are incremental, those of the highest are full, and those between are differential.
+A backup may then still be the base of a newer one when its turn to be deleted comes,
+and its deletion is postponed until nothing depends on it.
+Diffmonger never has to postpone a deletion, because a parent outlives its child (Lemma~\ref{lem:parent-outlives}).
+
+\subsection{The pyramidal time frame}
+
+Aggarwal, Han, Wang and Yu~\cite{clustream} summarise a data stream as it passes,
+and keep the summaries of chosen moments, which they call snapshots,
+so that the state of the stream over any recent period can be approximated.
+In their \emph{pyramidal time frame} a snapshot is taken at every tick of a clock;
+a snapshot taken at a time divisible by $\alpha^i$ is of order $i$;
+and only the last $\alpha + 1$ snapshots of each order are kept.
+A snapshot that belongs to several orders is kept once.
+
+For $\alpha = 2$ this is diffmonger's pruning schedule:
+the snapshot taken at time $k$ is discarded at time $T(k) = k + 3\cdot\LSB(k)$,
+so that the snapshots kept at time $n$ are exactly the nodes of $A_n$ other than 0.
+Indeed, a node $k = a\cdot 2^e$, with $a$ odd, is among the last three multiples of $2^e$ up to $n$
+exactly when $Q_e - 2 \leq a \leq Q_e$,
+which is the condition for $k$ to be in $A_n$ (proof of Theorem~\ref{thm:structure});
+and a node that is among the last three multiples of a lower power of two
+is among the last three multiples of $2^e$ too.
+Their bound on the number of snapshots kept at time $T$, which is $(\alpha + 1)\log_\alpha T$,
+is $3\log_2 n$ here, where Corollary~\ref{cor:size} gives the number exactly;
+and their guarantee that, for every $h$, some snapshot kept is at least $h$ old and at most $2h$ old
+is the property of Theorem~\ref{thm:geom}.
+Their snapshots are complete summaries, none of which depends on another,
+so the question of what a kept snapshot depends on does not arise there.
+
+\subsection{Diffmonger's tree}
+
+In these terms, diffmonger's tree has the parent rule of skip-deltas
+and the pruning schedule of the pyramidal time frame with $\alpha = 2$.
+The rule and the schedule fit together because a parent outlives its child (Lemma~\ref{lem:parent-outlives}):
+every snapshot that the schedule keeps can be stored as a difference from a snapshot that is itself kept
+(Theorem~\ref{thm:closure}), and a single full snapshot suffices, however long the history.
+I know of no earlier description of this combination.
+
+Section~\ref{sec:structure} gives the exact number of nodes kept,
+and Section~\ref{sec:efficiency} gives the cost of storing them as differences.
+That cost does not arise in either of the works above:
+skip-deltas are never pruned, and the snapshots of the pyramidal time frame are not differences.
+
+\begin{thebibliography}{9}
+\raggedright
+\setlength{\itemsep}{0pt}
+\renewcommand{\UrlFont}{\ttfamily\small}
+\bibitem{fenwick}
+P.~M. Fenwick.
+\newblock A new data structure for cumulative frequency tables.
+\newblock \emph{Software---Practice and Experience}, 24(3):327--336, 1994.
+
+\bibitem{hudson-list}
+G.~Hudson.
+\newblock Re: Whither delta combiner.
+\newblock Message to the Subversion developers' mailing list, 11 February 2002.
+\\ \url{https://svn.haxx.se/dev/archive-2002-02/0635.shtml}.
+
+\bibitem{hudson-notes}
+G.~Hudson.
+\newblock Notes on keeping version histories of files, 2002.
+\\ \url{https://web.mit.edu/ghudson/thoughts/file-versioning}.
+
+\bibitem{svn-skip-deltas}
+The Apache Subversion project.
+\newblock Skip-deltas in Subversion.
+\newblock The file \texttt{notes/skip-deltas} of the Subversion source.
+\\ \url{https://apache.googlesource.com/subversion/+/trunk/notes/skip-deltas}.
+
+\bibitem{pugh}
+W.~Pugh.
+\newblock Skip lists: a probabilistic alternative to balanced trees.
+\newblock \emph{Communications of the ACM}, 33(6):668--676, 1990.
+
+\bibitem{dump-v7}
+\texttt{dump}(1M).
+\newblock In \emph{UNIX Programmer's Manual}, Seventh Edition, volume~1.
+\newblock Bell Telephone Laboratories, 1979.
+
+\bibitem{dump-bsd}
+\texttt{dump}(8).
+\newblock In \emph{NetBSD System Manager's Manual}, 2019.
+\\ \url{https://man.netbsd.org/dump.8}.
+
+\bibitem{acronis}
+Acronis.
+\newblock Tower of Hanoi backup scheme.
+\newblock In the documentation of Acronis Backup \& Recovery~10.
+\\ \url{https://www.acronis.com/en-us/support/documentation/ABR10/1432.html}.
+
+\bibitem{clustream}
+C.~C. Aggarwal, J.~Han, J.~Wang, and P.~S. Yu.
+\newblock A framework for clustering evolving data streams.
+\newblock In \emph{Proceedings of the 29th International Conference on Very Large Data Bases},
+  pages 81--92, 2003.
+\end{thebibliography}
+
+\end{document}

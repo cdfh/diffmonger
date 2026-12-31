@@ -1,6 +1,9 @@
 #ifndef DIFFMONGER_UTIL_PASSWORDBUFFER_HPP
 #define DIFFMONGER_UTIL_PASSWORDBUFFER_HPP
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <span>
 #include <string_view>
 #include <memory>
@@ -23,58 +26,33 @@
 // bypass any such safety. Possibly a better mitigation is to encrypt
 // the password. While this provides zero theoretical security advantage,
 // it offers a practical advantage in substantially increasing the practical
-// difficulty of recoverying both the ciphertext and the key from memory.
+// difficulty of recovering both the ciphertext and the key from memory.
 
 
 namespace diffmonger {
 
 class FdOwner;
 
+/**
+ * A secret in memory that is locked (never swapped out), excluded from core
+ * dumps, and not copied into child processes (cryptographic-design.md §3).
+ *
+ * Each buffer's storage is a mapping of whole pages of its own, which
+ * makes MADV_DONTFORK possible (on heap memory it would break a child's
+ * malloc between fork and exec). A freed buffer's mapping is zeroed, the
+ * whole of it, and kept for reuse, never unlocked or unmapped: unlocking could unlock pages
+ * locked before the allocation (by mlockall(), say), and memory once
+ * locked is kept for every later buffer that fits in it. A new buffer takes
+ * the smallest kept mapping it fits in, and maps a new one only if none
+ * does; since a mapping is at least a page and nearly every secret is
+ * smaller, after the first few buffers no system call is made. The kept
+ * mappings are shared by all threads, under a mutex.
+ */
 class PasswordBuffer
 {
 public:
-    enum class TolerateSwapEnabled
-    {
-        False = 0,
-        True,
-    };
+    explicit PasswordBuffer(size_t length);
 
-    enum class TolerateCoreDumps
-    {
-        False = 0,
-        True,
-    };
-
-    struct Options
-    {
-        TolerateSwapEnabled tolerateSwapEnabled = TolerateSwapEnabled::False;
-        TolerateCoreDumps tolerateCoreDumps = TolerateCoreDumps::False;
-        /**
-         * Undo the effects of MADV_DODUMP.
-         * This is disabled by default because there's no way to know whether
-         * calling code marked memory regions as MADV_DODUMP prior to and independently
-         * to the constructor doing so. For all we know,
-         * main() explicitly marked the entire address space as MADV_DODUMP,
-         * in which case it would be terrible to undo that.
-         * In the current application, the user is likely to only be asked for at most two
-         * passwords in the lifetime of the program, and so there's essentially
-         * zero downside to failing to mark regions as DODUMP,
-         * but there are potential real security issues with doing so.
-         * Ditto for unlock_on_destruction.
-         */
-        bool dodump_on_destruction = false;
-        bool unlock_on_destruction = false;
-
-        Options()
-            : tolerateSwapEnabled{TolerateSwapEnabled::False},
-              tolerateCoreDumps{TolerateCoreDumps::False}
-        {}
-
-        auto operator<=>(Options const &) const = default;
-    };
-
-    PasswordBuffer(size_t length,
-                   Options options = Options{});
 
     /**
      * Delete all other constructors, including default and move constructors.
@@ -89,22 +67,36 @@ public:
 
     std::unique_ptr<PasswordBuffer> clone() const;
 
-    static std::unique_ptr<PasswordBuffer> readline(
-        FdOwner fd, Options options = Options{});
 
-    // Read until the first occurrence of sentinel,
-    // or until EOF if sentinel is empty.
-    // May read beyond the EOF, in which case extra chars are discarded.
+    /**
+     * Reads until the first occurrence of sentinel, or until EOF if
+     * sentinel is empty, or until limit bytes have been read, whichever
+     * comes first. The buffer starts as a whole page and doubles as it
+     * fills, up to limit, so that only about twice what is read is ever
+     * locked: a caller that refuses more than n bytes passes n + 1, and
+     * refuses a result longer than n, without reading or locking the rest.
+     * The result is the buffer read into, shortened in place to what was
+     * read. May read beyond the sentinel, in which case the extra bytes
+     * are discarded (zeroed). beforeRead, if given, is called before each
+     * read; what it throws leaves no buffer behind.
+     */
     static std::unique_ptr<PasswordBuffer> readuntil(
         FdOwner fd,
         std::span<char const> sentinel = {},
-        Options options = Options{});
+        size_t limit = SIZE_MAX,
+        std::function<void()> const &beforeRead = {});
 
+    /**
+     * Asks at the terminal, with echo off, and returns the line typed,
+     * without its newline. A signal that would end the command (SIGHUP,
+     * SIGINT, SIGQUIT, SIGTERM) or stop it (SIGTSTP) takes effect only
+     * once echo is back on; after a stop, the passphrase is asked for
+     * again from the start (cryptographic-design.md §3).
+     */
     // TODO: Use pinentry(1) for this.
     static std::unique_ptr<PasswordBuffer> readPasswordFromTty(
         std::string_view prompt,
-        std::filesystem::path tty = "/dev/tty",
-        Options options = Options{});
+        std::filesystem::path tty = "/dev/tty");
 
     void write(FdOwner const &fd) const;
 
@@ -126,34 +118,22 @@ public:
 protected:
     std::unique_ptr<PasswordBuffer> resizedTo(size_t const newlen) const;
 
-    // Ensure the current instance would have been successfully constructed
-    // had it been constructed with the given options.
-    void ensureCompatible(Options options) const;
-
-    void clear() noexcept;
+    /** Shortens the buffer to newlen <= getSize(), in place. */
+    void shrinkTo(size_t newlen) noexcept;
 
 private:
     /**
-     * Unaligned storage large enough to hold the password when aligned to page boundaries.
-     * Page alignment is needed for madvise().
-     */
-    std::unique_ptr<char[]> bytes;
-
-    /**
-     * Pointer to page-aligned start of password
-     * (which, due to alignment,  may not be start of \c bytes).
+     * Start of this buffer's mapping, page-aligned, of capacity bytes
+     * (a multiple of the page size, at least length + 1, the byte after the
+     * password being room for a null terminator, which is not secret).
      * The password can contain arbitrary data; it is not null terminated.
      */
     char *password;
+    size_t capacity;
     /**
      * Password length.
      */
-    size_t length = 0;
-
-    Options options;
-
-    bool unlock_required = false;
-    bool dodump_required = false;
+    size_t length;
 };
 
 }

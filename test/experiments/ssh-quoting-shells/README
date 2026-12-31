@@ -1,0 +1,88 @@
+ssh-quoting-shells: which login shells read back which quoting of a remote
+command unchanged (for design.md §4.15).
+
+sshd runs the remote command as `$SHELL -c <line>`, <line> being ssh's
+arguments joined by spaces. `run.py` runs `<shell> -c <line>` for each
+shell installed and three ways of writing <line>, the command being
+`./printargs` (which writes its arguments NUL-terminated), over every
+single byte 1 to 255 as an argument and some thirty chosen vectors (empty,
+quotes, backslashes, newlines, the grammar's `=value` words, expansions,
+operators). Run: `python3 run.py` (no ssh is involved).
+
+Result, with dash 0.5.12 (as sh), bash, ksh93, zsh, busybox ash, fish and
+tcsh as Debian packages them:
+
+- none (the words joined by spaces, as ssh does with a plain vector):
+  every shell changes some. A vector of plain words (`zfs receive -u
+  tank/a_b-c.d:e@diffmonger-7-…`) is unchanged in all eight. The grammar's
+  `=value` words (`receive-args=-o =compression=lz4`) are unchanged in the
+  POSIX shells but not in zsh, which reads a word beginning with `=` as a
+  command to look up; tcsh changes `=1`.
+- posix (each word in single quotes, a single quote written `'\''`):
+  unchanged in sh, dash, bash, ksh, zsh and busybox sh, for every case.
+  fish changes any word holding a backslash before a backslash, a quote or
+  the end of the word (a backslash escapes those two inside its single
+  quotes). tcsh changes a word holding a newline or `!`.
+- octal (`exec sh -c 'eval "exec $(printf "<the posix line, every byte
+  written \ooo>")"'`): unchanged in all eight, for every case. The login
+  shell sees one single-quoted word holding nothing any of them treats
+  specially there, and `sh` does the rest; four times the length.
+
+`leading-chars.sh`: what each shell does with a word beginning with `=`.
+zsh replaces `=word` by the path of the command `word` (its "equals
+expansion", on by default), and fails the whole command when there is no
+such command: `=-n`, `=zfs` (where zfs is not on PATH), `=user@host` and
+`=compression=lz4` all fail, `=ls` becomes `/usr/bin/ls`. tcsh reads `=1`
+as the directory stack. The others leave them alone. Words beginning with
+`+`, `,`, `:`, `@`, `%` or `^` (each followed by `-n`, `zfs`, `user@host`,
+`compression=lz4`, `1`, `a/b` or nothing) are unchanged in all seven
+shells run (`-c`, so no interactive history; `^` begins a history
+substitution at the start of an interactive tcsh line, and a negated glob
+in zsh with `extendedglob`).
+
+A restricted bash (`bash --restricted`, rbash) refuses `exec`: `exec sh -c
+'…'` fails there, `sh -c '…'` works.
+
+`decoder.py`: the decoder of design.md §4.15
+(“The remote command”), run as `<sh> -c <script> sh ./printargs <words>`
+with every byte outside `[A-Za-z0-9 _./:=@,+-]` written as a format
+escape `\ooo` and `%` as `%%`, for words holding `'`, a backslash,
+trailing newlines, `%`, conversions (`%d%s`), a digit after an escape,
+words beginning with `-` (`-u`, `--`, `-v`), the empty word, and every byte
+1 to 255. dash, bash, ksh, zsh and busybox sh each give back the exact
+words. Not run here: FreeBSD's and illumos' sh, whose `printf` manuals
+document the format's `\ooo` and `%%`.
+
+`line-through-login-shells.py`: the whole line, as sshd runs it (`<login
+shell> -c <line>`), with sh, dash, bash, ksh, zsh, busybox sh, fish and
+tcsh as the login shell, over every single byte and some awkward vectors:
+exact in all eight. The login shell sees bare `sh` and `-c`, the script in
+single quotes (no `'`, backslash, `!` or newline in it), and each word in
+single quotes holding only `[A-Za-z0-9 _./:=@,+-]`, `%` and backslashes
+before digits.
+
+`decoder-locales.py`: the same decoder, and the same without its
+`LC_ALL=C`, over every byte, some UTF-8 words and 300 random vectors of
+awkward and invalid bytes (302 in all), the locale unset, UTF-8 (by
+LC_ALL, LANG or LC_CTYPE), GBK, empty and unknown; and whether the
+command's environment is the one sh was given.
+
+- With it: every shell exact in every locale, but ksh in GBK (73 vectors).
+  That is ksh's own: in GBK `ksh -c 'exec "$@"' sh …` puts a backslash
+  before one of `&()*?` after a byte that begins a character it does not
+  complete (`\320?`). Words valid in GBK are unchanged, and in UTF-8 every
+  word is.
+- Without it: bash (5.2) differs in UTF-8 in 3 vectors: `${b%x}` gives
+  garbage (uninitialised memory) when a byte that begins a multibyte
+  character is followed by a backslash, as in `\303\134x`; and in GBK
+  bash (133), ksh (211) and zsh (184) differ.
+- The environment is unchanged, but that ksh passes on empty an LC_ALL
+  that names an unknown locale. bash warns of one twice, not once.
+
+`real-sshd.sh`: `external-command-test` with a real `ssh` in place of the
+dummy, to an sshd on this machine (OpenSSH 9.6), the user's login shell
+being dash, bash, zsh, ksh, fish or tcsh, in C and C.UTF-8: every word
+exact in all twelve. And what `ssh` exits with: 255 when it cannot connect
+or log in, when the remote command exits 255, and, with bash or zsh as the
+login shell (which exec their last command), when it is killed; 137 when it
+is killed under dash or tcsh; 127 when the program is not found.

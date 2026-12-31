@@ -9,7 +9,7 @@ namespace diffmonger {
 
 Uuid Uuid::random()
 {
-    auto fd = FdOwner::from_syscall(open("/dev/urandom", O_RDONLY), "open", "/dev/urandom");
+    auto fd = FdOwner::from_syscall(open("/dev/urandom", O_RDONLY | O_CLOEXEC), "open", "/dev/urandom");
     std::array<std::byte, size> bytes;
     ioutil::readBytesExact(fd, bytes);
     return Uuid{bytes};

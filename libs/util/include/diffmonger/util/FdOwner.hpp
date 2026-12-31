@@ -64,6 +64,12 @@ public:
     static FdOwner dup(int const fd);
 
     /**
+     * Like dup(int), but the new fd has O_CLOEXEC set,
+     * so that it is not inherited by child processes.
+     */
+    static FdOwner dup_close_on_exec(int const fd);
+
+    /**
      * Move constructor.
      * Makes the moved-from fd empty.
      */
@@ -151,6 +157,11 @@ public:
      * Exception safety: strong.
      */
     void mov2(int const target_fd);
+
+    /**
+     * Wrapper around dup2().
+     */
+    void dup2(int const target_fd) const;
 
     /**
      * Like mov2(), but if the current FdOwner is empty,

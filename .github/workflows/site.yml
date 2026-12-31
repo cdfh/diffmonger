@@ -1,0 +1,62 @@
+# Builds diffmonger's website, the documentation and the man pages as HTML
+# and the proofs as a PDF, and publishes it on GitHub Pages. Everything but
+# the publishing is the build's target site (cmake/site.cmake), which makes
+# the same site offline, so that what is published can be checked locally
+# first.
+#
+# A pull request builds the site, which fails if a page is wrong (pandoc,
+# mandoc, pdflatex, or a link to a page the site has not), and publishes
+# nothing. A push to main, or a run by hand (Actions, "Run workflow"),
+# publishes it.
+#
+# Publishing needs, once, in the repository's settings: Pages, "Build and
+# deployment", Source: "GitHub Actions".
+
+name: Site
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One publication at a time; one under way is finished, not cancelled.
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      # The build's needs (design/reproducing.md §1: g++ 13 and CMake are the
+      # runner's), pandoc and mandoc for the HTML, and for Proofs.pdf,
+      # pdflatex with the packages Proofs.tex uses (texlive-latex-recommended)
+      # and the Type 1 font of its lists' bullets, a bitmap without it
+      # (cm-super-minimal).
+      - run: >-
+          sudo apt-get update && sudo apt-get install --yes --no-install-recommends
+          groff-base mandoc pandoc texlive-latex-recommended cm-super-minimal
+      - run: cmake -S . -B build
+      - run: cmake --build build --parallel "$(nproc)" --target site
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: build/site
+
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

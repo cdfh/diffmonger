@@ -1,8 +1,9 @@
-#ifndef LIBS_UTIL_INCLUDE_DIFFMONGER_UTIL_IOUTIL_HPP
-#define LIBS_UTIL_INCLUDE_DIFFMONGER_UTIL_IOUTIL_HPP
+#ifndef DIFFMONGER_UTIL_IOUTIL_HPP
+#define DIFFMONGER_UTIL_IOUTIL_HPP
 
 #include <diffmonger/util/FdOwner.hpp>
 
+#include <cstdint>
 #include <span>
 #include <vector>
 #include <filesystem>
@@ -10,6 +11,15 @@
 
 namespace diffmonger {
 namespace ioutil {
+
+/**
+ * Wrapper around the write() syscall that continues on EINTR.
+ * Returns true on success and false on failure.
+ * On failure, errno is preserved (i.e., as set by the write() syscall).
+ * This function is async-signal-safe (see signal-safety(7)).
+ */
+bool writeall(int const fd, std::byte const *ptr, size_t const nbytes) noexcept;
+
 /**
  * The same as write(), but guarantees that the data shall not be copied to userspace
  * memory (it's obviously the caller's responsibility to ensure the memory pointed
@@ -35,7 +45,6 @@ void write(FdOwner const &fd, std::span<std::byte const> data);
  * gets close()ed upon returning.
  */
 void write2(FdOwner fd, std::span<std::byte const> data);
-
 
 /**
  * Read the entirety of the fd into a buffer and return said buffer.
@@ -85,15 +94,19 @@ void consume2(FdOwner fd, std::span<std::byte> const buffer, F const &f)
     consume(fd, buffer, f);
 }
 
-std::vector<std::byte> readfile(std::filesystem::path const &path);
-
 /**
- * Try to read a file, or return the std::system_error that would otherwise
- * be thrown, with the code appropriately set.
- * A code of ENOENT indicates no such file.
+ * Try to read a file whole, or return the std::system_error that would
+ * otherwise be thrown, with the code appropriately set. A code of ENOENT
+ * indicates no such file. A file of more than max bytes is refused with
+ * EFBIG, having read max + 1 bytes of it and no more: the extra byte is how a
+ * larger file is told from one of exactly max bytes without reading it all.
+ * An error reading an open file is thrown.
  */
 std::expected<std::vector<std::byte>, std::system_error>
-tryReadFile(std::filesystem::path const &path);
+tryReadFile(std::filesystem::path const &path, size_t max = SIZE_MAX);
+
+/** tryReadFile(), throwing its error. */
+std::vector<std::byte> readfile(std::filesystem::path const &path, size_t max = SIZE_MAX);
 
 void writefile(std::filesystem::path const &path,
                std::span<std::byte const> const bytes,

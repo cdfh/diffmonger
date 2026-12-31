@@ -61,27 +61,7 @@ void run(size_t const n)
     printf("Maximum relative cost of %f at Node %zu\n",
            max_disk_usage.value, max_disk_usage.at.value);
 
-
-    /*
-     * max_disk_writes(n) shall be O(log n).
-     * Prove by showing disk_write_cost(n) is O(nlog n).
-     * Proof:
-     * Assume n = 2^k.
-     * [This is without loss of generality:
-     *  Suppose n != 2^k. Then n = 2^k + m, where m < 2^k.
-     *  By assumption, disk_write_cost(n) is O(log n). Thus, also in O(log n) are:
-     *    disk_write_cost(2^k + m) and disk_write_cost(2^(k + 1)). Since 2^(k + 1) > n,
-     *    disk_write_cost(n) is also O(log n).]
-     * disk_write_cost = sum_{i=0}^{2^k} LSB(i).
-     * LSB(i) = 2^j if i = m*2^j, for odd m. Since i < 2^k, 1 <= m < 2^(k - j).
-     * There are therefore 2^(k - j)/2 = 2^(k - j - 1) such values of m.
-     * Thus, reexpressing the sum as a combination of count*2^j, for j in [0, k], gives
-     * disk_write_cost = sum_{j=0}^k count*2^j = sum_{j=0}^k 2^(k - j -1)*2^j
-     *                                         = sum_{j=0}^k 2^(k - 1)
-     *                                         = (k + 1)*2^(k - 1)
-     *                                         = (log(n) + 1)*(n/2),
-     * which is O(nlog n).
-     */
+    // This is O(log n): design/proofs/Proofs.tex, "Write amplification".
     printf("Maximum relative disk writes of %f at Node %zu\n",
            max_disk_writes.value, max_disk_writes.at.value);
 }

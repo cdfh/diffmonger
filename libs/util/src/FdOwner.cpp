@@ -44,10 +44,8 @@ FdOwner FdOwner::dup() const
     return FdOwner::dup(fd);
 }
 
-FdOwner FdOwner::dup_close_on_exec() const
+FdOwner FdOwner::dup_close_on_exec(int const fd)
 {
-    ensureNotEmpty("dup_close_on_exec");
-
     auto const fd2 = fcntl(fd, F_DUPFD_CLOEXEC, 0);
 
     if (fd2 == -1)
@@ -56,6 +54,13 @@ FdOwner FdOwner::dup_close_on_exec() const
             "FdOwner::dup_close_on_exec: fcntl(fd, F_DUPFD_CLOEXEC, 0) failed");
 
     return FdOwner{fd2};
+}
+
+FdOwner FdOwner::dup_close_on_exec() const
+{
+    ensureNotEmpty("dup_close_on_exec");
+
+    return FdOwner::dup_close_on_exec(fd);
 }
 
 bool FdOwner::is_close_on_exec() const
@@ -101,16 +106,26 @@ void FdOwner::mov2(int const target_fd)
 {
     ensureNotEmpty("mov2");
 
-    // The actual dup2() would be a no-op, but semantically, the caller has taken
-    // ownership of the fd by assigning it to the raw integer target_fd.
-    // Thus, we call release() to release ownership without close()ing.
     if (fd == target_fd)
+        // The actual dup2() will be a no-op, but we need to maintain two invariants:
+        //   1) {this} is empty upon returning, with the associated fd close()ed.
+        //   2) If {this} was non-empty prior to the call,
+        //      then upon returning, target_fd must be valid and open.
+        // Calling release() satisfies both. Without doing so, the second invariant
+        // will be invalidated upon calling reset() prior to returning.
         release();
 
-    if (::dup2(fd, target_fd) == -1)
-        throw std::system_error(errno, std::system_category(), "FdOwner::mov2: dup2 failed");
+    dup2(target_fd);
 
     reset();
+}
+
+void FdOwner::dup2(int const target_fd) const
+{
+    ensureNotEmpty("dup2");
+
+    if (::dup2(fd, target_fd) == -1)
+        throw std::system_error(errno, std::system_category(), "dup2");
 }
 
 void FdOwner::ensureNotEmpty(char const * const method) const

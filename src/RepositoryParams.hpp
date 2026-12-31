@@ -1,24 +1,26 @@
 #ifndef DIFFMONGER_REPOSITORYPARAMS_HPP
 #define DIFFMONGER_REPOSITORYPARAMS_HPP
 
-#include <diffmonger/util/FdOwner.hpp>
-
-#include <memory>
-
 namespace diffmonger {
 
-class RepositoryStructure;
+struct InitArgs;
 
+/**
+ * The core's parameters that initargs give (design.md §3.1); the driver's
+ * are the command line's to read (driver::InitParameters).
+ */
 struct RepositoryParams
 {
     bool encryption;
-    size_t min_seconds_between_snapshots;
-
-    // Throws InvalidParams
-    void verify() const;
 };
 
-std::unique_ptr<RepositoryParams> createRepositoryParams(RepositoryStructure const &);
+/**
+ * The core's parameters of initargs, parsed with the build's grammars, the
+ * core's and the driver's (design.md §3.1): defined by the command line, in
+ * libdiffmonger-<driver> (Driver.hpp). Throws std::runtime_error if a grammar
+ * is not one this build knows or the arguments do not parse.
+ */
+RepositoryParams repositoryParams(InitArgs const &initArgs);
 
 }
 

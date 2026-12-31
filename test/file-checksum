@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""The checksum that ends every file of a repository but diffmonger-version
+and blob, and every copy of a key slot ({concept:file-checksum}, design.md
+§3): the BLAKE2b hash, 16-byte output, of the record before it. For the
+tests that make or edit such a file by hand, so that what they test is
+reached past the checksum:
+
+    file-checksum seal FILE...     FILE holds a record: append its checksum
+    file-checksum reseal FILE...   FILE's record was edited: replace its last
+                                   16 bytes by the record's checksum
+    file-checksum record FILE      print FILE's record: its bytes less the
+                                   last 16, unchecked
+    file-checksum append FILE TEXT append TEXT to FILE's record, and replace
+                                   its checksum by the new record's
+    file-checksum rechain REPO [NODE...]
+                                   ids of REPO were edited: make each node
+                                   given, or every node, belong with its
+                                   Fenwick parent there again, in increasing
+                                   order (design.md §3.2,
+                                   {concept:id-chain}): the parent's checksum,
+                                   the last 16 bytes of each record, and then
+                                   the node's own. An id too short to have
+                                   one, and a node whose parent is absent, are
+                                   left as they are
+    file-checksum version ID [FILE]
+                                   print the backend version field of the id
+                                   ID as it is stored (design.md §3.2: the
+                                   text, or with encryption its ciphertext);
+                                   or, given FILE, replace the field by
+                                   FILE's bytes, and ID's checksum by the new
+                                   record's
+
+Written from design.md alone, with Python's own BLAKE2b, so that it is not
+diffmonger checking itself.
+"""
+
+import hashlib
+import os
+import sys
+
+
+def checksum(record):
+    return hashlib.blake2b(record, digest_size=16).digest()
+
+
+def rechain(repository, nodes):
+    def path(node):
+        return os.path.join(repository, "snapshots", str(node), "id")
+
+    nodes = nodes or os.listdir(os.path.join(repository, "snapshots"))
+    for node in sorted(int(n) for n in nodes):
+        parent = node & (node - 1)
+        if node == 0 or not os.path.exists(path(parent)):
+            continue
+        with open(path(parent), "rb") as f:
+            chained = f.read()[-16:]
+        with open(path(node), "rb") as f:
+            record = f.read()[:-16]
+        if len(record) < 16 + 32 + 17:
+            continue
+        record = record[:-16] + chained
+        with open(path(node), "wb") as f:
+            f.write(record + checksum(record))
+
+
+def version(path, replacement):
+    with open(path, "rb") as f:
+        record = f.read()[:-16]
+    # node, timestamp; bytes, the snapshot identifier; then the field, bytes.
+    at = 16
+    at += 4 + int.from_bytes(record[at:at + 4], "little")
+    end = at + 4 + int.from_bytes(record[at:at + 4], "little")
+    if replacement is None:
+        sys.stdout.buffer.write(record[at + 4:end])
+        return
+    with open(replacement, "rb") as f:
+        field = f.read()
+    record = record[:at] + len(field).to_bytes(4, "little") + field + record[end:]
+    with open(path, "wb") as f:
+        f.write(record + checksum(record))
+
+
+def main():
+    modes = ("seal", "reseal", "record", "append", "rechain", "version")
+    if len(sys.argv) < 3 or sys.argv[1] not in modes:
+        sys.exit(__doc__)
+    mode = sys.argv[1]
+    if mode == "version":
+        if len(sys.argv) > 4:
+            sys.exit(__doc__)
+        version(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None)
+        return
+    if mode == "append":
+        if len(sys.argv) != 4:
+            sys.exit(__doc__)
+        path = sys.argv[2]
+        with open(path, "rb") as f:
+            record = f.read()[:-16] + sys.argv[3].encode()
+        with open(path, "wb") as f:
+            f.write(record + checksum(record))
+        return
+    if mode == "rechain":
+        rechain(sys.argv[2], sys.argv[3:])
+        return
+    for path in sys.argv[2:]:
+        with open(path, "rb") as f:
+            data = f.read()
+        record = data if mode == "seal" else data[:-16]
+        if mode == "record":
+            sys.stdout.buffer.write(record)
+            continue
+        with open(path, "wb") as f:
+            f.write(record + checksum(record))
+
+
+main()

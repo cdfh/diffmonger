@@ -13,11 +13,20 @@
 
 namespace diffmonger {
 
-template <template <typename> typename C, typename T>
-std::optional<T *> maybe_back(C<T> const container)
+/**
+ * The last element of container, or null if it is empty: an optional
+ * reference. The container is taken by reference, so the pointer is into the
+ * caller's own, valid for as long as a reference to back() would be, and
+ * const exactly when the container is. A temporary is refused: its elements
+ * would be gone before the pointer could be used.
+ */
+template <typename C>
+auto maybe_back(C &container) -> decltype(&container.back())
 {
-    return container.empty() ? std::nullopt : std::optional{ &container.back() };
+    return container.empty() ? nullptr : &container.back();
 }
+template <typename C>
+void maybe_back(C const &&) = delete;
 
 template <typename T>
 std::optional<typename std::decay_t<T>::value_type> maybe_back_value(T &&container)
@@ -33,20 +42,13 @@ std::optional<It> maybe_back_iterator(It begin, It end)
     return std::optional{ std::prev(end) };
 }
 
-// template <typename T>
-// std::optional<T const &> maybe_back(std::span<T const> const span)
-// {
-//     return span.empty() ? std::nullopt : std::optional{ span.back() };
-// }
-
-
 
 template <typename T>
 T *propagate_const_ptr(std::unique_ptr<T> &x) { return x.get(); }
 template <typename T>
 T const *propagate_const_ptr(std::unique_ptr<T> const &x) { return x.get(); }
 template <typename T>
-T *propagate_const_ptr(std::unique_ptr<T> &&x) { static_assert(false); }
+T *propagate_const_ptr(std::unique_ptr<T> &&) { static_assert(false); }
 
 
 template <typename ...Args>

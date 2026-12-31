@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# A command to run zfs through, given as the zfs driver's zfs-cmd
+# (zfs-cmd=<this> =zfs; design.md §4.12), that injects one fault, on real ZFS
+# as on the fake.
+#
+# If FAULT_FILE names a file containing "<verb>:kill" or "<verb>:fail", the
+# next zfs command whose verb (the argument after zfs's own name) is <verb>
+# either kills its parent, diffmonger, with SIGKILL, or exits 1, without
+# running zfs. The file is emptied when the fault fires, so it fires once. A
+# failed send writes some bytes first, to leave a partial stream behind.
+# Otherwise it runs its arguments.
+
+if [[ -n "$FAULT_FILE" && -s "$FAULT_FILE" ]]; then
+    IFS=: read -r fault_verb fault_how < "$FAULT_FILE"
+    if [[ "$2" = "$fault_verb" ]]; then
+        : > "$FAULT_FILE"
+        [[ "$2" = send ]] && head -c 20000 /dev/urandom
+        case "$fault_how" in
+            kill) kill -9 "$PPID"; exit 1 ;;
+            fail) echo "fault-cmd: injected failure" >&2; exit 1 ;;
+        esac
+    fi
+fi
+exec "$@"

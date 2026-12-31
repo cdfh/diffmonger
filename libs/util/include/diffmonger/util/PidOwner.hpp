@@ -5,6 +5,7 @@
 #include <system_error>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include <unistd.h>
@@ -46,7 +47,7 @@ class PidOwner
      * method when no signal is explicitly given.
      * A value of 0 (corresponding to SIGNULL) results in kill() being a noop.
      */
-    int signal;
+    int signal = 0;
 
 public:
     PidOwner() noexcept
@@ -60,48 +61,46 @@ public:
     }
 
     /**
-     * Creates a PidOwner by forking,
-     * returning an empty PidOwner in the child process and a populated
-     * PidOwner in the parent process.
+     * Run the given functor in a child process, returning a PidOwner to the parent.
+     *
+     * Important; fork safety: use this with extreme caution if more than one
+     * thread exists at the time of calling.
+     *
+     * POSIX defines fork safety in multithreaded programs very strictly:
+     * After fork() in a multithreaded process, the only safe operations in the child are:
+     *  - async-signal-safe functions (see signal-safety(7))
+     *  - _exit()
+     *  - the exec() functions.
+     *
+     * diffmonger itself is single-threaded (in a debugging build, systemvp3()
+     * checks this before forking),
+     * but the rule above is kept anyway so that the child stays trivially correct.
+     *
+     * f must be noexcept: an exception escaping f in the child would unwind into
+     * the parent's code, now running in the child process.
      */
-    static PidOwner fork(std::string name = std::string{})
-    {
-        int const pid = ::fork();
-
-        if (pid == -1)
-            throw std::system_error(errno, std::system_category(), "fork failed");
-
-        return pid ? PidOwner{pid, std::move(name)} : PidOwner{};
-    }
-
     template <typename F>
     static PidOwner runInChild(F &&f, std::string name = std::string{})
     {
-        auto pid = fork(std::move(name));
+        static_assert(std::is_nothrow_invocable_v<F &&>,
+                      "PidOwner::runInChild(): f must be noexcept");
 
-        if (!pid)
+        int const pid = ::fork();
+
+        if (pid == 0)
         {   // Child.
-            try
-            {
-                std::forward<F>(f)();
-                ::exit(0);
-            } catch (std::runtime_error const &e)
-            {
-                fprintf(stderr, "Error: %s\n", e.what());
-            } catch (std::logic_error const &e)
-            {
-                fprintf(stderr, "Logic error: %s\n", e.what());
-            } catch (std::exception const &e)
-            {
-                fprintf(stderr, "Exception: %s\n", e.what());
-            } catch (...)
-            {
-                fprintf(stderr, "Unknown error");
-            }
-            std::abort();
+            // ::_exit() rather than ::exit(); the latter may:
+            //  - flush stdio buffers (double flushing inherited buffers),
+            //  - run atexit() handlers
+            //  - touch global locks that are shared with the parent
+            std::forward<F>(f)();
+            ::_exit(0); // <-- do not replace with ::exit().
         }
 
-        return pid;
+        if (pid == -1)
+            throw std::system_error(errno, std::system_category(), "fork");
+
+        return PidOwner{pid, std::move(name)};
     }
 
     /**
@@ -169,7 +168,7 @@ public:
 
     /**
      * Like reset(), but using the stored signal instead of a given signal.
-     * If it is intended to make the current instance empty by simplying
+     * If it is intended to make the current instance empty by simply
      * wait()ing on the process without first killing, then use wait().
      */
     void reset()
@@ -181,7 +180,7 @@ public:
      * Kill the underlying process with the given signal and then wait() for it,
      * leaving the object in an empty state once done.
      *
-     * The exception safety of this method is naunced.
+     * The exception safety of this method is nuanced.
      * The method itself has strong exception safety.
      * However, if it throws, then necessarily, the instance shall still not
      * be empty after throwing, and whatever the error that triggered the exception was,

@@ -1,213 +1,170 @@
 # Diffmonger
 
-Diffmonger is an incremental backup tool for Linux that creates
+Diffmonger is a user-space incremental backup tool for Linux that creates
 ZFS snapshots and
-stores them in a repository directory as encrypted incremental differences.
+stores them in a repository as encrypted incremental differences.
 It was designed for backing up ZFS filesystems to
-untrusted cloud file storage and providing resilience against ransomware attacks.
+untrusted cloud file storage and for providing resilience against ransomware attacks.
+
+## Premise
+
+Diffmonger is run periodically (e.g., by cron)
+to create and store snapshots of an underlying ZFS dataset.
+Each created snapshot is stored as a node in a diffmonger repository.
+Nodes are identified by integer node numbers,
+starting at zero and increasing consecutively thereafter.
+
+Any held node can be recovered from a diffmonger repository.
+However, diffmonger does not hold nodes indefinitely:
+it prunes the repository so that the number of held nodes grows logarithmically
+with the number of snapshots taken,
+with the spacing between retained nodes increasing approximately
+geometrically with distance from the most recent node.
+Diffmonger guarantees that for any target node in the past,
+either that node exists or there exists a retained
+node between it and the midpoint between it and the most recently created node
+(see [Tree structure](docs/tree.md)).
+
+As an example,
+after the creation of node 1000, the repository contains the following nodes:
+1000,
+999,
+998,
+996,
+992,
+984,
+976,
+960,
+928,
+896,
+832,
+768,
+640,
+512,
+256,
+and 0.
+Suppose it is desired to restore from a node $`d`$ snapshots in the past.
+While the node $`1000 - d`$ may not exist,
+diffmonger guarantees that a node in the interval
+$`[1000 - d, 1000 - \lfloor d/2 \rfloor]`$ shall.
+For instance, while node 845, which is $`d = 155`$ nodes in the past,
+no longer exists,
+node 896 does, a mere 51 nodes later,
+despite only 16 nodes existing to represent a history spanning 1001 nodes.
+
+In the modern age,
+it is as important to protect against malware as it is to protect against drive failure.
+Diffmonger seeks to make this as easy as possible
+by providing commands to replicate a diffmonger repository to
+another—presumably remote—mirror repository.
+These commands act as a firewall, safeguarding the mirror repository,
+so that even if the source repository becomes compromised,
+the data already on the mirror repository is safe.
+
+Just like an ordinary repository, a mirror repository undergoes pruning.
+Without protection,
+a compromised source could create millions of rogue nodes
+that do not contain useful data and use them to flood the mirror,
+forcing pruning of legitimate nodes.
+To guard against such an attack,
+every diffmonger mirror is configured with a maximum node intake rate.
+All incoming nodes are placed in quarantine by the mirror,
+with nodes graduating from the quarantine no faster than the maximum intake rate.
+Only when a node graduates does it trigger pruning.
+
+Updates reach a diffmonger mirror either by the source pushing them
+or by the mirror pulling them.
+In both cases, the transport method is unspecified,
+although SSH is typical.
+
+A diffmonger repository can be encrypted,
+with support for hardware security tokens (smartcards) implementing HMAC protocols.
+Decryption is only required during recovery operations.
+Neither taking snapshots nor running mirroring commands
+requires entering a passphrase.
+Further, a diffmonger repository can be configured with multiple key slots,
+corresponding to different passphrases or different hardware security tokens.
+Each key slot holds the repository's secret in encrypted form,
+and is optionally stored with the repository.
+A new key slot can be added to the repository at any time,
+although to do so requires authorisation by an existing key slot.
+The mirroring commands are aware of stored key slots,
+so that newly-added key slots are replicated on the mirror,
+providing they carry proof of authorisation
+(a cryptographic signature).
+Key slots can also be retired,
+again, with proof of authorisation,
+whereupon mirror repositories delete them.
+
+A diffmonger repository is a directory containing ordinary files.
+All files, save for several small exceptions,
+are immutable: they never change, other than if deleted by pruning.
+This makes syncing a diffmonger repository over a network bandwidth-efficient:
+only new files ever need to be sent,
+even when the repository is encrypted.
 
 
-## Efficient incremental differences
 
-Most incremental backup systems build chains of differences between consecutive snapshots,
-with the chains being periodically broken and restarted from full images to avoid unbounded
-linear growth.
-Diffmonger is different.
-It organises snapshots as nodes in a tree structure,
+## A tree of differences
+
+
+The most direct approach to incremental backups is to
+compute differences between consecutive snapshot points,
+producing a chain of differences from which any snapshot can be reconstructed.
+This results in a chain that grows linearly with number of snapshots taken,
+which is undesirable as it implies linearly increasing recovery times and storage space.
+These costs can be capped by periodically restarting the chain from a full image.
+However, restarting in this way discards all earlier snapshot history.
+
+Diffmonger takes a different approach.
+It organises snapshots as nodes in a tree structure
+(a [Fenwick tree](https://en.wikipedia.org/wiki/Fenwick_tree)),
 where each snapshot is stored as a difference relative to its parent,
-forming a chain of differences anchored at the tree's root---the initial snapshot.
-The depth of the tree,
-and thus the maximum length of any chain,
+forming a chain of differences anchored at the tree's root—the initial snapshot.
+The depth of the tree, and thus the maximum length of any chain,
 grows logarithmically with the number of snapshots taken,
-precluding the need to break chains to prevent linear growth.
+avoiding the need to break chains to prevent linear growth.
 
-To limit overlap between stored differences,
-diffmonger applies a pruning strategy.
-As new nodes are added,
-existing nodes are pruned so that the number retained is at most twice the tree's depth,
-with spacing between retained nodes increasing geometrically with distance from
+To bound storage space as well, diffmonger applies a pruning strategy.
+As new nodes are added, existing nodes are pruned so that the number retained
+is at most twice the depth of the unpruned tree,
+with spacing between retained nodes increasing roughly geometrically with distance from
 the most recent node.
-This results in there always being at least one retained snapshot within a factor of two
-of any historical distance into the past.
+This results in there always being at least one retained snapshot
+within a factor of two of any historical distance into the past.
 
+For example, after 1,000,001 snapshots have been taken, only 27 nodes are stored:
 
-## Security
-
-Diffmonger was designed to be resilient against the following threat model:
-
-- The repository may be intentionally shared with an untrusted remote server
-  (see [Zero trust file storage](#zero-trust-file-storage)).
-- The local system may become compromised by ransomware (or other malware or an attacker)
-  and attempt to render remote mirrors
-  of the repository useless,
-  either by direct deletion of files
-  or by flooding the repository with malignant snapshots in hope of forcing the remote
-  mirror into pruning valid snapshots
-  (see [Resilience to ransomware](#resilience-to-ransomware)).
-- The repository may become available to malicious parties who
-  attempt to brute force
-  the passphrase in the distant future with currently unavailable technology
-  (see [Resilience to brute force attacks](#resilience-to-brute-force-attacks)).
-
-
-### Zero-trust file storage
-
-While diffmonger runs locally and does not establish network connections,
-diffmonger is designed under the assumption that the user will mirror its
-repository directory to an untrusted remote storage location.
-To protect confidentiality,
-diffmonger supports encryption of repository data
-via the [libsodium](https://libsodium.org) library.
-With encryption enabled, a diffmonger repository contains an asymmetric key pair,
-with both the secret key and repository data encrypted using the
-[XChaCha20-Poly1305](https://en.wikipedia.org/wiki/ChaCha20-Poly1305) algorithm.
-Key derivation is performed with the memory-hard Argon2id algorithm.
-
-While all payload data is encrypted,
-some limited metadata is not. In particular,
-ZFS snapshot GUIDs are not encrypted,
-and so an attacker with access to both the repository and the ZFS dataset
-will be able to verify that the repository relates to the dataset.
-Additionally, the snapshot node number and timestamp are not encrypted.
-
-### Resilience to ransomware
-
-Diffmonger assumes that the local system may at any point become compromised
-by ransomware, after which it can no longer be trusted.
-To protect the integrity of any remote mirrors of the local repository,
-files in diffmonger repositories are immutable once created.
-Thus, any remote storage location should be configured to accept only new
-files from the client,
-and to never accept modifications or deletions of existing files.
-
-Since the remote storage location will not reproduce file deletions,
-diffmonger is designed to enable remote mirrors to handle their own
-repository pruning. In particular, diffmonger exposes a dedicated
-repository pruning command,
-which does not require access
-to either the encryption passphrase or the original zfs dataset
-(_offline_ pruning).
-Further, the pruning command quarantines new files so that a compromised local
-system can not force remote pruning of valid snapshots by flooding the repository
-with malignant snapshots.
-When a repository is created,
-a quarantining schedule is specified, which states the rate at which
-new snapshots can contribute towards pruning;
-incoming snapshots are throttled to this rate.
-The approach is robust against forged timestamps
-by virtue of the remote repository files being immutable once created,
-so that while the malignant snapshots may have their timestamps forged to make them
-appear older, they can never succeed in appearing older than the most recent
-valid snapshot.
-
-
-## Resilience to brute-force attacks
-
-To provide defence against brute-force attacks, diffmonger:
-
-i) supports multiple key slots and reading the passphrase from a file descriptor
-   so as to facilitate use of hardware security tokens
-   (see [Hardware security tokens](#hardware-security-tokens)),
-ii) uses a memory-hard key derivation function, and
-iii) supports reading additional passphrase material from a file descriptor
-   (see [Key files](#key-files)).
-
-### Hardware security tokens
-
-By accepting the passphrase from a file descriptor,
-the user is free to use external tooling to obtain an
-[HMAC](https://en.wikipedia.org/wiki/HMAC)
-from a hardware [security token](https://en.wikipedia.org/wiki/Security_token)
-and communicate it to diffmonger via the file descriptor.
-Each diffmonger repository has a stable UUID, which may be used as
-salt material for the HMAC.
-
-### Key files
-
-Where a hardware security token is not available,
-a key file may be created and stored on an external information storage device
-(USB stick, QR code, pen and paper, etc)
-and provided to diffmonger via file descriptor.
-The derived key is computed from the concatenation of the file descriptor input
-and the typed password.
-Without the key file,
-the repository cannot be decrypted.
-However, unlike with a hardware security token,
-if the attacker gains access to the key file, then they are able to perform an offline
-brute force attack on the passphrase without being forced through the bottleneck of
-a security token.
-Therefore, use of a hardware security token is preferred if at all possible.
-
-
-# Tree structure
-
-Diffmonger's tree structure and the invariants it satisfies
-are central to its value as a backup tool.
-This section introduces the tree and its value from a user perspective by way of examples.
-It then goes on to define the mathematical structure of the tree and the invariants it
-maintains.
-
-Recall from the introduction that every snapshot taken by diffmonger results in a node
-being inserted into a tree structure.
-These nodes are assigned consecutive integer indices starting from 0.
-Figure 1 shows the tree after 24 snapshots have been taken.
-Recall that each snapshot is stored as a difference from its parent in the tree,
-forming a chain anchored at the root.
-Thus, to reconstruct the snapshot associated with node 23,
-diffmonger applies the following chain of differences:
-0, 16, 20, 22, 23. The snapshots associated with the other nodes in the tree
-can be reconstructed in a similar way.
-
-![Figure 1: The tree after the insertion of 24 nodes. Only nodes 23,22,21,20,18,16,12,8, and 0 are alive.](./docs/tree-23-kept-nodes-only.svg)
-
-The tree contains only 9 nodes despite 24 snapshots having been taken,
-and so it is apparent that most snapshots were short lived and have since been pruned.
-To visualise the sparsity of the tree,
-Figure 2 shows the tree as it would exist had no nodes been pruned
-(pruned nodes are unshaded);
-without pruning, the tree becomes a regular
-[Fenwick tree](https://en.wikipedia.org/wiki/Fenwick_tree).
-
-![Figure 2: The tree after the insertion of the 24 nodes, with pruned nodes shown (unshaded). The tree is rightwards leaning, with the greatest depth of 5 at the right spine and a depth of 2 at the left spine (note: this is a description of the current tree for readers without access to images; in the general case, a Fenwick tree is not always deepest at the right spine, but is always right leaning).](./docs/tree-23.svg)
-
-The sparsity becomes increasingly extreme as more snapshots are taken.
-Figure 3 shows the tree as it exists after 7920 snapshots have been taken
-and Figure 4 shows the tree after 1,000,001 snapshots have been taken
-(in both cases, showing only the alive nodes as the corresponding Fenwick trees are too large to visualise).
-
-![Figure 3: The tree after insertion of 7920 nodes. Only nodes 7919,7918,7917,7916,7914,7912,7908,7904,7896,7888,7872,7840,7808,7744,7680,7552,7424,7168,6656,6144,5120,4096,2048, and 0 are alive.](./docs/tree-7919-kept-nodes-only.svg)
-
-![Figure 4: The tree after insertion of 1,000,001 nodes. Only nodes 1000000,999999,999998,999996,999992,999984,999968,999936,999872,999808,999680,999424,998912,998400,997376,995328,991232,983040,966656,950272,917504,851968,786432,655360,524288,262144, and 0 are alive.](./docs/tree-1000000-kept-nodes-only.svg)
-
-Despite the sparsity, each tree contains a high density of nodes near the
-most recently inserted node.
-For example, although the 1000001-tree contains only 27 nodes,
-those nodes include 1000000, 999999, 999998, 999996, and 999992.
-Represented as offsets from the most recently inserted node,
-these are 0, -1, -2, -4, and -8.
-While this initially appears to be a sequence of 0 followed by successive negative powers of two,
-the sequence later goes on to make deviations from this pattern.
-However, these deviations are minor (shifts and additional insertions)
-and do not change the trend of an approximately doubling progression.
-
-This density structure is perhaps most readily apparent by plotting
-the nodes as spikes on a number line.
-Figures 5, 6, and 7 show the nodes present in the 24-tree, 7920-tree, and 1000001-tree, respectively,
-each plotted as upwards ticks on a number line with 0 at the left and values increasing to the right.
-Also plotted are ticks at the positions of $`\{n, n - 2^0, n - 2^1, \ldots,\}`$
-where $n$ is the most recently inserted node.
-While the upper ticks often do not align with the lower ticks,
-they have a similar density structure.
-
-<!-- ./build/diffmonger alive node=23 | \
-   xargs ./tools/numberline-visualisation.pl >docs/comb.tex ; \
-   ( cd docs ; latex comb.tex && dvisvgm comb.dvi --font-format=woff )
--->
-![Figure 5: The nodes of the 24-tree, plotted as upper spikes on a number line. Relative to the right, spikes are at 0, -1, -2, -3, -5, -7, -11, -15, and -23.](./docs/comb-23.svg)
-
-![Figure 6: The nodes of the 7920-tree, plotted as upper spikes on a number line. Relative to the right, spikes are at 0, -1, -2, -3, -5, -7, -11, -15, -23, -31, -47, -79, -111, -175, -239, -367, -495, -751, -1263, -1775, -2799, -3823, -5871, and -7919.](./docs/comb-7919.svg)
-
-![Figure 7: The nodes of the 1000001-tree, plotted as upper spikes on a number line. Relative to the right, spikes are at 0, -1, -2, -4, -8, -16, -32, -64, -128, -192, -320, -576, -1088, -1600, -2624, -4672, -8768, -16960, -33344, -49728, -82496, -148032, -213568, -344640, -475712, -737856, -1000000.](./docs/comb-1000000.svg)
+```
+$ diffmonger-zfs util/alive-after node=1000000
+1000000
+999999
+999998
+999996
+999992
+999984
+999968
+999936
+999872
+999808
+999680
+999424
+998912
+998400
+997376
+995328
+991232
+983040
+966656
+950272
+917504
+851968
+786432
+655360
+524288
+262144
+0
+```
 
 To demonstrate the benefit of this density structure,
 suppose that after taking the snapshot corresponding to node 1,000,000,
@@ -224,201 +181,38 @@ two nodes are nearby: nodes 999,680 and 999,808.
 Despite only 27 nodes being stored, spanning a history of 1,000,001 snapshots,
 it was possible to find a stored node only 79 snapshots prior to the target node.
 
-## Mathematical details
+The tree, its mathematical structure and its efficiency are described in
+[Tree structure](docs/tree.md).
 
-The tree's unusual structure arises from two functions,
-```math
-P(n) = n - \mathrm{LSB}(n),
-```
-and
-```math
-T(n) = n + 3\cdot\mathrm{LSB}(n),
-```
-where $`n \in \mathbb{Z}_{> 0}`$ and
-$`\mathrm{LSB}(n)`$ is the value of the least significant set bit of $n$
-(i.e., so that if $`n = \sum_{i \geq 0}\ c_i 2^i,`$ where $`c_i \in \{0,1\},`$
-then $`\mathrm{LSB}(n) = 2^{\min\{i \geq 0 : c_i = 1\}}`$).
-If $n$ is a non-root node in the tree, then $P(n)$ is its parent
-and $T(n)$ is the point at which it shall be pruned from the tree
-(i.e., so that after insertion of node $T(n)$, node $n$ shall no longer exist).
-It immediately follows that the set of nodes alive after the insertion of node $n$
-is given by
-```math
-A_n = \{ k \in \mathbb{Z} \  \mid \  k \leq n \wedge T(k) > n \}.
-```
 
-These dynamics give rise to the following three invariants:
+## Security
 
-1. After insertion of node $n$,
-   a path exists from the inserted node to the root that is $O(\log n)$ in depth
-   (lifetime invariant).
-1. The total number of stored snapshots in the diffmonger repository at the time of
-   taking the $n$-th snapshot is $`{O(\log n)}`$ (repository size invariant).
-1. After insertion of node $n$,
-   then for all $`m \in \mathbb{Z}`$, $`0 < m \leq n`$,
-   there always exist at least one alive node in
-   $`\{ k \in \mathbb{Z} \  \mid \  n - m \; \leq \; k \; \leq \; n - \lfloor m/2 \rfloor\}`$
-   (node distribution invariant).
+Diffmonger's threat model,
+and its defences against ransomware, untrusted file storage and brute-force attacks,
+are set out in [Security](docs/security.md).
 
-Proofs of these invariants are given in comments in [diffmonger.hpp](src/diffmonger.hpp).
-
-## Efficiency analysis
-
-Diffmonger's tree structure necessarily incurs some space overhead and write amplification
-compared to storing snapshots as an unbroken linear chain of differences.
-Assuming that each snapshot introduces 1 unit of new, unique, incompressible data
-(i.e., so that compression and deduplication opportunities do not apply),
-then a linear chain is the optimal storage mechanism to avoid space overhead and
- write amplification.
-Diffmonger's amortised space consumption is a factor of 2.5 times the optimal,
-and its amortised write amplification grows with the logarithm of the number of
- snapshots taken.
-A repository with $2^28$ commits will incur a total write amplification of 15x the optimal.
 
 # Usage
 
-## Repository initialisation
+Diffmonger is built once for each backend driver (see [Driver model](#driver-model)),
+and every command is run by the build of the repository's driver:
+`diffmonger-zfs` for ZFS.
+`diffmonger-zfs help` lists the commands, and `diffmonger-zfs <command> help`
+shows a command's page, which says everything it does and every parameter it takes;
+the same pages are installed as man pages (`man diffmonger-zfs-snapshot`),
+and can be read [online](https://cdfh.github.io/diffmonger/man/diffmonger-zfs.html).
 
-To use diffmonger to backup a target dataset, first a repository must be created:
+The use of diffmonger is described in:
 
-```bash
-diffmonger R="$path" init zfs
-```
-
-## Key pair initialisation
-
-Encryption is enabled by default, although can be disabled if required by setting
-`encryption=false`. If encryption is enabled,
-then a subsequent command is necessary to initiate a key-pair:
-
-```bash
-diffmonger R="$path" init-keypair  # Prompts for a password
-```
-
-## Taking snapshots
-
-At this point,
-the repository is ready for creating and storing snapshots:
-
-```bash
-diffmonger R="$path" snapshot dataset="$zfs_dataset"
-```
-
-This command creates a zfs snapshot, running `zfs snapshot` on the given dataset,
-and receives and stores the snapshot by means of `zfs send`.
-The created snapshot must remain in the dataset and should never be deleted by the user.
-A typical configuration is for a cronjob to run the `snapshot` command at a regular interval.
-
-## Recovering from a snapshot
-
-At any point,
-a snapshot from the repository can be recovered to a given dataset:
-
-```bash
-diffmonger R="$path" restore dataset="$zfs_dataset"
-```
-
-**Restoration is destructive**: existing data and snapshots are irrecoverably lost.
-It is therefore expected to restore to a temporary dataset.
-
-The `restore` command accepts a `node` parameter for restoring to a specific node:
-
-```bash
-diffmonger R="$path" restore node="$node" dataset="$zfs_dataset"
-```
-
-If left unspecified, the command restores to the most recently taken snapshot.
-
-If restoring to a historic node,
-the dataset and the repository become unaligned because the dataset has historic
-state rather than current state.
-To continue to use diffmonger for taking snapshots,
-this misalignment needs to be resolved,
-either by reverting the repository to the same historic state,
-or by keeping the dataset current.
-
-### Reverting the repository
-
-To revert the repository to an earlier state,
-use the `export-repository` command with a `node` parameter:
-
-```bash
-diffmonger R="$destination_repository" init zfs # ...
-diffmonger R="$destination_repository" init-keypair
-diffmonger R="$source_repository" \
-   export-repository cmd=diffmonger \
-                        =R="$destination_repository" \
-                        =snapshot-import \
-                        =dataset="$dataset" \
-                     node="$node" \
-                     dataset="$dataset"
-```
-
-This exports the given source repository, `$source_repository`,
-up to the given node (inclusive), to a newly created
-destination repository, `$destination_repository`.
-After completion, the destination repository can safely continue to take
-snapshots of the given dataset, `$dataset`:
-
-```bash
-diffmonger R="destination_repository` snapshot dataset="$dataset"
-```
-
-Reverting the repository in this way is a heavyweight operation:
-the source repository's available snapshot history, up to the given node,
-is replayed on the given dataset,
-with each restored snapshot being stored afresh in the destination repository.
-This approach is intended for recovery from a remote repository following a
-(local) ransomware attack.
-Suppose the local system became affected by ransomware sometime after
-creation of node `$node`. Then all subsequent nodes must be considered tainted,
-and further, the remote repository must be assumed to have spurious files
-injected into it by the ransomware. However, provided the remote repository
-was configured to enforce immutability of existing files,
-the `export-repository` command can cleanly recreate the repository as it
-existed just before the attack, resulting in a fresh,
-untainted repository that is safe for resumed regular usage.
-However, for everyday purposes, this methodology is heavyweight.
-
-### Reverting the dataset
-
-For restoring from ordinary disk failures or for reviewing individual files
-at historic nodes,
-it is overwhelmingly preferred to restore to a temporary dataset with the
-`restore` command, as described above, and use `rsync`, `tar`, or other tooling
-to synchronise the restored dataset to the live dataset.
-
-Diffmonger provides the `list-nodes` command to investigate which nodes are available for restoring:
-
-```bash
-diffmonger R=cdfh-diffmonger.LOkfZhQJFsyz list-nodes show-timestamps=true
-```
-
-Successive nodes can be restored onto the same temporary dataset without needing to
-remove the dataset between operations:
-
-```bash
-    diffmonger R="$primary_repository" list-nodes \
-        | {
-        while read node ; do
-            diffmonger R="$primary_repository" restore node="$node" \
-                       dataset="$DIFFMONGER_DATASET/diffmonger-temporary-dataset"
-        done ; }
-```
-
-## Offline pruning
-
-As described in [Resilience to ransomware](#resilience-to-ransomware),
-if the repository is being mirrored to remote file storage,
-then the remote system should be responsible for performing its own
-pruning and should not reproduce file deletions from the source repository.
-Pruning is "offline": it does not require the encryption passphrase
-and it does not require access to the zfs dataset.
-
-```bash
-diffmonger R="$path" prune-repository
-```
-
+- [Case study](docs/case-study.md)
+- [Repository initialisation](docs/repositories.md)
+- [Snapshots](docs/snapshots.md)
+- [Mirroring](docs/mirroring.md)
+- [Recovering a source](docs/recovery.md)
+- [Security](docs/security.md)
+- [Tree structure](docs/tree.md)
+- [Grammar](docs/grammar.md)
+- [Questions and answers](docs/faq.md)
 
 ## Caveats
 
@@ -428,104 +222,43 @@ Diffmonger stores only the zfs snapshots that it itself creates;
 it does not store any zfs snapshots that were created outside of diffmonger.
 Additionally, it does not store children/dependants of its given datasets.
 
-### Immutable initialisation
-
-A diffmonger repository is initialised only once,
-at which point its initialisation parameters become immutable.
-If it is later desired to change initialisation parameters
-(e.g., to enable or disable encryption),
-then the repository must be exported with the `export-repository` command.
-
-
 ### Non-goals and limitations
 
-Diffmonger provides no means for offline (i.e., without decryption)
-verification of repository integrity.
-This is intentional: there are existing widely available solutions for preventing
+Diffmonger does not replace storage that protects its own data.
+There are existing widely available solutions for preventing
 and/or detecting corruption at a memory level (e.g., ECC memory),
 a filesystem level (e.g., zfs, btrfs),
 and at a file transfer level (e.g., rsync),
-and so the principle of separation of concern dictates
-that these tools should be used rather than diffmonger reimplementing their functionality
-locally.
-Nevertheless, diffmonger will detect corruption when restoring,
-but this requires a live dataset and for the repository passphrase to be given.
+and these should be used to keep a repository and its replicas intact.
+Nevertheless, every file diffmonger writes carries a checksum,
+so that damage is reported as damage,
+and `diffmonger-zfs verify` checks a whole repository offline (i.e., without decryption),
+its files and the rules its structure must keep,
+on a source, a mirror, or a replica copied back to a local filesystem.
+It shows that the files present are undamaged, not that none is missing:
+a copy is checked against its original (see [Mirroring](docs/mirroring.md)).
+It stops at the first damage it finds;
+which nodes can still be restored is then for `list-nodes` and `restore` to show.
+A checksum guards against accidental damage only:
+an attacker can compute one as easily as diffmonger.
 
-
-## Grammar
-
-Various diffmonger commands need to accept vector arguments
-in a way that is not well supported by the traditional `getopt` grammar.
-In order to eliminate any potential for quoting bugs,
-diffmonger introduces a new grammar,
-which is defined in eBNF notation as:
-
-       argv = subcommandargv { <$> subcommandargv }
-       subcommandargv = subcommandname { <$> param }
-       param = paramname paramvalue
-       paramvalue = ":" [assignvalue] { <$> assignvalue }
-                  | "=" value { <$> assignvalue }
-                  | "+=" value
-       assignvalue = "=" value
-
-where `argv` is the input arguments array
-(i.e., as represented by `argc`/`argv` in `main()`),
-`<$>` represents advancing to the next element in the `argv` array,
-and `value` represents arbitrary data (binary or otherwise).
-
-In cases where there are no vector arguments,
-this grammar results in a mix between `git` style subcommands and `dd` style argument processing:
-
-       command param1:=value sub-command param2:=value
-
-However, it is possible for either parameter to unambiguously accept a vector of arguments:
-
-       command param1:=value1 =value2 =value3 sub-command param2:=value1 =value2 =value3
-
-It is also possible for a parameter to accept a zero-vector argument:
-
-       command param:
-
-This is distinct to accepting a single empty-string argument:
-
-       command param:=
-
-The colon in the `:=` syntax for initiating a vector assignment is optional if the argument
-is not the empty vector, in which case the grammar exactly mimics that of `dd`,
-other than for accepting sub-commands:
-
-       command param1=value sub-command param2=value
-
-Additionally, to facilitate scripting, it is possible to append to and/or reset existing vector arguments:
-
-       command param+=value1 param+=value2 param+=value3 param=newvalue1 param+=newvalue2
-
-In the above, `param` was initially assigned the vector `[value1, value2, value3]`,
-but was then reassigned with the vector `[newvalue1, newvalue2]`.
-This is useful in scripts that let the user append additional arguments to a command:
-
-       command param="default value" "${USERARGS[@]}"
-
-(using bash syntax for appending each element of the bash `USERARGS`
-variable to the end of the command arguments).
-For bash scripts that seek to assign a parameter from a vector bash variable,
-the pattern substitution syntax can be used:
-
-       command param:"${paramvalues[@]/#/=}"
-
-This allows assignment of arbitrary vector values from bash variables without any
-risk of shell escaping issues. Similar syntaxes are available in other shells.
-The same syntax can be used to append to an already set parameter:
-
-       command param=initial0 =initial1 "${additionalvalues[@]/#/param+=}"
 
 # Driver model
 
-Diffmonger is in principle filesystem agnostic
-as it separates its business logic from its filesystem logic
+Diffmonger separates its business logic from the filesystem's
 by means of a backend driver interface.
-However, currently a driver only exists for zfs,
-but diffmonger has been designed with btrfs and git support in mind.
+A driver is chosen when diffmonger is compiled:
+each is built as an executable of its own, `diffmonger-<driver>`,
+and serves only repositories of its own driver.
+A repository records its driver when it is created,
+and every other build refuses it, naming the build to use.
+The driver's parameters (for zfs, `dataset`, `zfs-cmd`, `receive-args`
+and `initial-receive-args`, and `raw` for `init`)
+are ordinary parameters of the commands that use the backend,
+and are documented on their pages.
+
+A driver exists only for zfs, built as `diffmonger-zfs`;
+diffmonger has been designed with btrfs and git support in mind.
 (Paired with git, diffmonger serves a different use case:
 creating secure git vaults that persist by means of encrypted git bundles.)
 
@@ -534,11 +267,11 @@ creating secure git vaults that persist by means of encrypted git bundles.)
 - Logarithmic snapshot retention and reconstruction complexity
 - Efficient space utilisation and quantified write amplification
 - Sparse Fenwick history structure
-- Append-only repository format suitable for cloud storage
 - Strong encryption (XChaCha20-Poly1305 + Argon2id)
 - Hardware-token and key-file support for multi-factor security
-- Offline pruning for zero-trust storage environments
-- Ransomware-resistant repository design
+- Mirrors that check what they receive and prune themselves,
+  without passphrase or dataset, quarantined against floods of rogue snapshots
+- Replicas on plain cloud storage, which runs nothing
 - Filesystem-agnostic driver architecture
 - Novel CLI grammar
 
@@ -548,3 +281,6 @@ Diffmonger is a work in progress.
 It is functional for its intended use cases,
 but is not production ready, and until its first release,
 the repository format may change without warning.
+While this message is present,
+it is not safe to use a repository with any version of diffmonger
+other than the one that created it.

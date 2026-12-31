@@ -1,0 +1,40 @@
+Whether flock(LOCK_EX) on the repository directory, opened read-only, can
+be the repository lock (design.md §4.1). Run on Linux 6.18, as root, on
+ext4 and tmpfs.
+
+check.py <empty directory>, as root: nine checks, all passing on both
+filesystems:
+
+1. two opens of the directory in one process exclude each other;
+2. closing the last descriptor releases the lock;
+3. another process is excluded; a holder killed by SIGKILL releases it;
+4. a child exec'd with the descriptor (pass_fds, as systemvp3() gives it
+   to a zfs command) keeps the lock after its parent's SIGKILL, until it
+   exits;
+5. a child without it (close-on-exec) does not keep it;
+6. nobody locks a root-owned r-xr-xr-x directory, and a second process of
+   nobody is excluded;
+7. a symlink to the directory reaches the same lock;
+8. flock and an OFD lock on one file do not exclude each other (expected:
+   a program that took one of them would not exclude one that took the
+   other, so diffmonger takes flock alone);
+9. a waiting flock interrupted by a handled signal fails with EINTR (the
+   code retries).
+
+By hand, in a mount namespace (unshare -m): a read-only bind mount of the
+directory is locked through it, and the lock excludes openers through the
+directory itself and through a second, writable bind mount.
+
+Read from the sources: Linux v6.12 fs/locks.c, flock(2): a descriptor
+opened for reading suffices (FMODE_READ | FMODE_WRITE), and the
+filesystem's own f_op->flock is called if it has one, otherwise
+locks_lock_file_wait(), the kernel's lock, which excludes every process
+on the machine. Directory file_operations without .flock, so the kernel's
+lock: nfs_dir_operations (fs/nfs/dir.c), cifs_dir_ops
+(fs/smb/client/cifsfs.c), fuse_dir_operations (fs/fuse/dir.c),
+v9fs_dir_operations (fs/9p/vfs_dir.c), ovl_dir_operations
+(fs/overlayfs/readdir.c); OpenZFS master, module/os/linux/zfs:
+zpl_dir_file_operations (zpl_file.c), zpl_fops_root and zpl_fops_snapdir
+(zpl_ctldir.c). With their own, cluster-wide: ceph_dir_fops (ceph_flock,
+fs/ceph/locks.c, no check of the open mode; ENOLCK when its lock state is
+lost), gfs2_dir_fops (gfs2_flock), ocfs2_dops (ocfs2_flock).

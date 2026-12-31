@@ -29,7 +29,7 @@ my @lower_ticks;
 
     my $i = 0;
     while (1) {
-        my $v = $max - (2 ** $i);
+        my $v = $max - (2**$i);
         last if $v < 0;
 
         if (!$lt_seen{$v}) {
@@ -45,7 +45,7 @@ my @lower_ticks;
 
 # Avoid division by zero if only 0 is present
 my $display_width = 12;  # cm
-my $scale = ($max > 0) ? ($display_width / $max) : 1;
+my $scale = ($max > 0) ? ($display_width/$max) : 1;
 
 print <<'EOF';
 \documentclass[tikz,border=5pt]{standalone}
@@ -59,17 +59,17 @@ print <<'EOF';
 EOF
 
 # Draw horizontal line
-printf "\\draw[thick] (0,0) -- (%.6f,0);\n", $max * $scale;
+printf "\\draw[thick] (0,0) -- (%.6f,0);\n", $max*$scale;
 
 # Upper ticks: original input points
 for my $p (@points) {
-    my $x = $p * $scale;
+    my $x = $p*$scale;
     printf "\\draw[thick] (%.6f,0) -- (%.6f,0.3);\n", $x, $x;
 }
 
 # Lower ticks: x - 2^i sequence
 for my $p (@lower_ticks) {
-    my $x = $p * $scale;
+    my $x = $p*$scale;
     printf "\\draw[thick] (%.6f,0) -- (%.6f,-0.3);\n", $x, $x;
 }
 

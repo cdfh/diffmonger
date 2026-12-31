@@ -111,7 +111,7 @@ sub layout {
         my $x = $next_x;
         $next_x += $dx;
 
-        my $y = -$level{$node} * $dy;
+        my $y = -$level{$node}*$dy;
 
         $pos{$node} = [$x, $y];
 
@@ -133,7 +133,7 @@ sub layout {
     # --------------------------------------------------------
 
     my $x = $child_x[-1];
-    my $y = -$level{$node} * $dy;
+    my $y = -$level{$node}*$dy;
 
     $pos{$node} = [$x, $y];
 

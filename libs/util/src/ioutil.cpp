@@ -4,30 +4,41 @@
 #include <unistd.h>
 #include <fcntl.h>
 
-#include <memory>
 #include <cassert>
 
 
 namespace diffmonger {
 namespace ioutil {
 
-void write_secure(FdOwner const &fd, std::span<std::byte const> data)
+
+// Writes full data; async-signal-safe.
+// Returns true on success, false on error.
+// If an error occurs, errno is preserved.
+bool writeall(int const fd, std::byte const *ptr, size_t const nbytes) noexcept
 {
-    while (!data.empty())
+    auto const end = ptr + nbytes;
+    while (ptr != end)
     {
-        ssize_t const nwritten = ::write(fd.get(), data.data(), data.size());
+        ssize_t const nwritten = ::write(fd, ptr, end - ptr);
 
         if (nwritten < 0)
         {
             if (errno == EINTR)
                 continue;
-            throw std::system_error(errno, std::system_category(), "write() failed");
+            return false;
         } else
-            data = { data.begin() + nwritten, data.end() };
+            ptr += nwritten;
     }
+    return true;
 }
 
-void write_secure2(FdOwner fd, std::span<std::byte const> data)
+void write_secure(FdOwner const &fd, std::span<std::byte const> const data)
+{
+    if (!writeall(fd.get(), data.data(), data.size()))
+        throw std::system_error(errno, std::system_category(), "write() failed");
+}
+
+void write_secure2(FdOwner fd, std::span<std::byte const> const data)
 {
     return write_secure(fd, data);
 }
@@ -37,7 +48,7 @@ void write(FdOwner const &fd, std::span<std::byte const> const data)
     return write_secure(fd, data);
 }
 
-void write2(FdOwner fd, std::span<std::byte const> data)
+void write2(FdOwner fd, std::span<std::byte const> const data)
 {
     write(fd, data);
 }
@@ -96,30 +107,33 @@ void readBytesExact(FdOwner const &fd,
         throw std::runtime_error(std::string(what));
 }
 
-std::vector<std::byte> readfile(std::filesystem::path const &path)
+std::expected<std::vector<std::byte>, std::system_error>
+tryReadFile(std::filesystem::path const &path, size_t const max)
 {
-    FdOwner fd = FdOwner::from_syscall(open(path.native().c_str(),
-                                            O_RDONLY),
-                                       "open",
-                                       path.native());
+    std::string const what = "Could not read file (" + path.native() + ")";
+    int const fd = open(path.native().c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd == -1)
+        return std::unexpected{std::system_error(errno, std::system_category(), what)};
+    FdOwner const owner{fd};
 
-    return read(std::move(fd));
+    if (max == SIZE_MAX)
+        return read(owner);
+
+    std::vector<std::byte> bytes(max + 1);
+    bytes.resize(readBytes(owner, bytes));
+    if (bytes.size() > max)
+        return std::unexpected{std::system_error(
+            EFBIG, std::system_category(),
+            what + ": it holds more than " + std::to_string(max) + " bytes")};
+    return bytes;
 }
 
-std::expected<std::vector<std::byte>, std::system_error>
-tryReadFile(std::filesystem::path const &path)
+std::vector<std::byte> readfile(std::filesystem::path const &path, size_t const max)
 {
-    int const fd = open(path.native().c_str(), O_RDONLY);
-
-    if (fd != -1)
-        return { read(FdOwner{fd}) };
-
-    return std::unexpected{ std::system_error(errno,
-                                              std::system_category(),
-                                              std::string{}
-                                              .append("Could not read file (")
-                                              .append(path.native())
-                                              .append(")")) };
+    auto bytes = tryReadFile(path, max);
+    if (!bytes)
+        throw bytes.error();
+    return std::move(*bytes);
 }
 
 void writefile(std::filesystem::path const &path,
@@ -127,7 +141,7 @@ void writefile(std::filesystem::path const &path,
                int mode,
                bool must_create)
 {
-    int const flags = O_WRONLY | O_CREAT |
+    int const flags = O_WRONLY | O_CREAT | O_CLOEXEC |
         (must_create ? O_EXCL : O_TRUNC);
 
     FdOwner fd = FdOwner::from_syscall(open(path.native().c_str(), flags, mode),

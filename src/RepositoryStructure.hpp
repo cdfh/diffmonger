@@ -1,24 +1,35 @@
 #ifndef DIFFMONGER_REPOSITORY_STRUCTURE_HPP
 #define DIFFMONGER_REPOSITORY_STRUCTURE_HPP
 
+#include "Formats.hpp"
+#include "RepositoryLock.hpp"
 #include "Node.hpp"
+#include "NodeUtil.hpp"
 #include "BackendDriver.hpp"
 
 #include <diffmonger/util/FdOwner.hpp>
 #include <diffmonger/util/Uuid.hpp>
 
+#include <array>
 #include <filesystem>
 #include <string>
 #include <vector>
 #include <memory>
 #include <optional>
+#include <span>
 #include <expected>
 #include <functional>
 #include <utility>
 
 namespace diffmonger {
 
-class KeyPair;
+
+/**
+ * The checksum that ends the id file of entry ({concept:file-checksum}),
+ * which its children hold ({concept:id-chain}). Every id read has decoded
+ * exactly, so its record is its encoding.
+ */
+NodeEntry::IdChecksum idChecksum(NodeEntry const &entry);
 
 /**
  * Abstraction around the diffmonger repository directory.
@@ -32,360 +43,385 @@ class RepositoryStructure
 {
 public:
 
-    /**
-     * Timestamp type.
-     * Thankfully, the C++ standard now defines the epoch of std::chrono::sys_time
-     * (https://eel.is/c++draft/time.clock.system#overview-1),
-     * and so it is not implementation defined:
-     *
-     * > Objects of type system_clock represent wall clock time from the
-     * > system-wide realtime clock. Objects of type sys_time<Duration> measure
-     * > time since 1970-01-01 00:00:00 UTC excluding leap seconds.
-     * > This measure is commonly referred to as Unix time.
-     * > This measure facilitates an efficient mapping between sys_time
-     * > and calendar types ([time.cal]).
-     */
-    using timestamp_t = std::chrono::sys_time<std::chrono::nanoseconds>;
-    static_assert(std::is_same_v<timestamp_t::rep, int64_t>);
+    /** A node's timestamp (Formats.hpp). */
+    using timestamp_t = diffmonger::timestamp_t;
 
     /**
-     * Class representing a stored node.
-     * Constructable only indirectly via RepositoryStructure::commit()
-     * and/or by deserialisation.
+     * A node being built in temporary-snapshot/ (design.md §4.2): its blob,
+     * created empty and open for writing. Only emptyTemporarySnapshot()
+     * makes one, so a node is always built in a scratch emptied first, and
+     * only commit() takes one. Nothing is cleaned up if it is dropped: the
+     * next emptying discards whatever is left, after a failure as after a
+     * power loss.
      */
-    class NodeEntry
+    class Scratch
     {
     public:
-        friend class RepositoryStructure;
-        friend struct serialisation::Codec<NodeEntry>;
+        FdOwner const &blob() const { return blobFd; }
 
-        /**
-         * Class to encapsulate the encrypted session keys used to encrypt the node's
-         * payload data. This is stored in the NodeEntry rather than in the payload
-         * file itself to enable future versions of diffmonger to efficiently re-encrypt
-         * a repository without needing to decrypt and re-encrypt the entire payload.
-         */
-        struct EncryptedSessionKeys
-        {
-            std::vector<std::byte> bytes;
-            auto operator<=>(EncryptedSessionKeys const &) const = default;
-        };
-
-        Node getNode() const { return node; }
-        timestamp_t getTimestamp() const { return timestamp; }
-        BackendDriver::SnapshotId::Encoded const &getEncodedSnapshotId() const
-        { return encodedSnapshotId; }
-        EncryptedSessionKeys const &getEncryptedSessionKeys() const
-        { return encryptedSessionKeys; }
-
-        auto operator<=>(NodeEntry const &) const = default;
     private:
-        Node node;
-        timestamp_t timestamp;
-        BackendDriver::SnapshotId::Encoded encodedSnapshotId;
-        EncryptedSessionKeys encryptedSessionKeys;
-
-        NodeEntry(Node node,
-                  timestamp_t timestamp,
-                  BackendDriver::SnapshotId::Encoded encodedSnapshotId,
-                  EncryptedSessionKeys encryptedSessionKeys)
-            : node(node),
-              timestamp(timestamp),
-              encodedSnapshotId(std::move(encodedSnapshotId)),
-              encryptedSessionKeys(std::move(encryptedSessionKeys))
-        {}
-    };
-
-    /**
-     * Hub for collecting state related to a snapshot prior to its permanent
-     * inclusion in the repository as a diffmonger node.
-     * Until an instance of this class is commited,
-     * both the instance and the associated state are considered ephemeral and can
-     * safely be discarded without risk of corrupting the repository or dataset.
-     * This class exists to eliminate risk of interrupted commands corrupting the
-     * repository. The act of commiting an instance is performed atomically
-     * by renaming a single directory on the filesystem.
-     *
-     * Ideally, the process of populating a TemporarySnapshot would have no side-effects.
-     * However, one side effect is unavoidable:
-     * the diffmonger snapshot command creates a snapshot in the underlying dataset,
-     * and so destruction of the corresponding TemporarySnapshot instance makes this
-     * snapshot unreachable.
-     * This is not a data correctness concern, but would create garbage in the dataset
-     * if left un mitigated. Therefore, each diffmonger repository has an UUID
-     * associated with it and the BackendDriver is expected
-     * to identify its snapshots deterministically on the basis of the node identifier
-     * and the repository UUID. Therefore, if one attempt to take a diffmonger snapshot
-     * leaves an orphaned snapshot in the underlying dataset,
-     * then the next attempt shall detect the previously orphaned snapshot
-     * (by virtue of knowing its name) and shall
-     * re-incorporate it into the repository. The naming scheme (and in particular,
-     * each repository having a UUID) guarantees that the adopted snapshot shall not
-     * be unrelated and just coincidentally named. The Controller implements this
-     * orchestration logic.
-     *
-     * Important: Only one TemporarySnapshot instance can exist for a given
-     * RepositoryStructure at a time. This uniqueness in checked at runtime.
-     *
-     * The TemporarySnapshot has an associated directory in the repository.
-     */
-    class TemporarySnapshot
-    {
         friend class RepositoryStructure;
-        struct Impl;
-    public:
-        TemporarySnapshot(std::shared_ptr<Impl>);
-
-        TemporarySnapshot(TemporarySnapshot const &) noexcept = delete;
-        TemporarySnapshot &operator=(TemporarySnapshot const &) noexcept = delete;
-
-        TemporarySnapshot(TemporarySnapshot &&) noexcept = default;
-        TemporarySnapshot &operator=(TemporarySnapshot &&) noexcept = default;
-
-        FdOwner takeFd();
-
-        /**
-         * No cleanup logic in the destructor:
-         * partial state is limited to the associated directory,
-         * which will be cleaned if necessary upon the next construction of a
-         * TemporarySnapshot.
-         * Putting cleanup logic in the destructor would be brittle:
-         * the "fault vector" is not limited to C++ exceptions,
-         * but also power-loss of the underlying system.
-         * Clearly, any cleanup logic would be useless in protecting against unexpected
-         * power loss, hence, the cleanup belongs in the constructor and not the destructor.
-         */
-        ~TemporarySnapshot();
-    private:
-        void commit(RepositoryStructure const &repositoryStructure, NodeEntry const &);
-        std::shared_ptr<Impl> impl;
+        explicit Scratch(FdOwner blob) : blobFd(std::move(blob)) {}
+        FdOwner blobFd;
     };
 
-
     /**
-     * Checks out the single TemporarySnapshot instance associated with this instance,
-     * or throws if it has already been checked out and not yet returned by
-     * commit().
+     * Writes nodeEntry as the node's id and commits the node by renaming
+     * temporary-snapshot/ to snapshots/<node>/, durably (design.md §4.2,
+     * §4.4): the commit point. The blob is made durable through scratch's
+     * descriptor first, so whatever was written through it, or through a
+     * copy of it, is. Nothing else: the breadcrumb is written when the node
+     * is finished (§8.1). Interrupted before the rename, it leaves only
+     * scratch, which the next use discards. The timestamp must not be below
+     * the newest node's (invariant R11).
      */
-    TemporarySnapshot checkOutTemporarySnapshot();
+    void commit(Scratch scratch, NodeEntry const &nodeEntry);
 
     /**
-     * Commit the TemporarySnapshot into the repository.
-     * The final action of this is to rename the temporary directory associated with the
-     * TemporarySnapshot from its temporary name to its permament name.
-     * The only effects of this method are changes to the directory and its contents.
-     * If the code throws or otherwise does not complete the rename operation,
-     * then the temporary directory will be discarded by diffmonger next time a temporary
-     * directory is needed by the current repository.
-     * In this way, the current method is exception safe:
-     * while the temporary directory may be left in a partial state upon an
-     * exception being thrown, this partial state has no subsequent effect.
-     *
-     * The value in nodeEntry.timestamp must be equal or greater to the previous
-     * node's timestamp, otherwise the commited node and all nodes thereafter shall
-     * fall faul of trust invariants and shall never become trusted.
-     * This invariant is maintained by using the timestamp returned by
-     * getNextSnapshotNodeAndTimestamp().
+     * Node's id, read and decoded. Throws std::runtime_error if it cannot
+     * be read, does not decode, or names another node (design.md §3.2).
      */
-    void commit(TemporarySnapshot temporarySnapshot,
-                Node node,
-                timestamp_t timestamp,
-                BackendDriver::SnapshotId::Encoded encodedSnapshotId,
-                NodeEntry::EncryptedSessionKeys encryptedSessionKeys);
-
-    std::filesystem::path getPayloadFile(Node const node) const;
-
-    NodeEntry getEncodedSnapshotId(Node const node) const;
-
-    std::optional<NodeEntry> tryGetEncodedSnapshotId(Node const node) const;
+    NodeEntry readNodeEntry(Node node) const;
 
     /**
-     * Returns a sorted vector of KeyPairs known to the repository.
-     * Note that this should never be used for decryption operations.
-     * This is because returning a vector is sensitive to DoS attacks where
-     * ransomware spams the repository by creating spurious keypairs,
-     * thereby preventing restore operations due to readKeyPairs() always throwing
-     * std::bad_alloc. This doesn't matter for encryption operations because
-     * encrypt operations are never attempts to restore.
-     * For decryption related operatinos, see instead withKeyPairs().
+     * Whether entry, of a node here or about to be, belongs with its Fenwick
+     * parent here ({concept:id-chain}, design.md §3.2): whether the parent's
+     * id, which must be present, ends with the checksum entry holds. True of
+     * node 0. Throws as readNodeEntry() does if the parent's id cannot be
+     * read.
      */
-    std::vector<std::unique_ptr<KeyPair>> readKeyPairs() const;
+    bool belongsWithParent(NodeEntry const &entry) const;
 
     /**
-     * DoS safe alternative to readKeyPairs().
+     * keys/public (cryptographic-design.md §2), or none if the repository has
+     * none. Throws CorruptRepository unless it is exactly its 1248 bytes.
      */
-    void withKeyPairs(
-        std::function<bool(KeyPair const &)> const &f) const;
+    std::optional<PublicKeys> readPublicKeys() const;
 
     /**
-     * Get the repository's initargs.
-     * Guaranteed to be non-empty.
+     * keys/public, which a repository with encryption enabled must have:
+     * without it the repository is corrupt (cryptographic-design.md §5.2),
+     * and CorruptRepository is thrown.
      */
-    std::vector<std::string> const &getInitArgs() const;
-    Uuid getRepositoryStructureFormatUuid() const;
-
-    std::optional<NodeEntry>
-    getNodeRelativeToLastTrusted(std::make_signed_t<Node::value_t> offset) const;
+    PublicKeys requirePublicKeys() const;
 
     /**
-     * Get all nodes, including untrusted nodes, up to (not including)
-     * the given end node, if non-zero.
-     * If the given end node is Node::initial_value(), returns all nodes up to
-     * getNextSnapshotNode().
-     * The returned nodes are sorted in increasing order.
+     * The fingerprints naming entries of keys/, in increasing order. keys/ is
+     * listed to the end; names other than public and a fingerprint's text (9
+     * characters, lower case) are ignored (cryptographic-design.md §2).
      */
-    std::vector<Node> getNodesIncludingUntrusted(Node end = Node::initial_value()) const;
+    std::vector<Fingerprint> listKeyEntries() const;
 
     /**
-     * State regarding the most recently trusted node.
-     * This state is needed for identifying the current node and for quarantining purposes.
-     * It is stored in a mutable file and updated whenever the repository
-     * is pruned (both when pruning was triggered directly by the prune-repository
-     * command, and when pruning was triggered indirectly by taking a snapshot).
-     * State that is written locally does not need to be mirrored to remote storage
-     * locations; instead, each time the remote storage locations run the prune-repository
-     * command, they discover new snapshots via fastForward() and then update their
-     * own local state files.
-     *
-     * Notes: storage of this state is unfortunately necessary under diffmonger's
-     * threat model, in particular, that an attacker can create arbitrary files in the
-     * repository directory. If the threat model did not include this,
-     * then a discovery algorithm could find the most recent node either in O(log(n)^2)
-     * (by successive queries for node existance on the nodes of the tree),
-     * or in O(log(n)) (by reading the snapshots dir).
-     * However, both algorithms are vulnerable to an attacker creating
-     * spurious snapshot files. The tree discovery method initially appears safe as it only
-     * relies upon querying nodes that are known to have once existed,
-     * and while a node exists,
-     * the threat model assumes that an attacker cannot mutate its state.
-     * However, it has a problem: once a node is pruned, the attacker is free to
-     * create a new malignant node under the old identifier, misleading the algorithm.
+     * The entry keys/<fingerprint>, a slot or a tombstone. Throws
+     * std::runtime_error if it does not parse; what that means is the
+     * caller's (restore skips it, with a warning).
      */
-    struct Breadcrumb
-    {
-        Node untrusted_begin;
-        /**
-         * Time at which the last trusted node became trusted.
-         * Across successive instances of Breadcrumb, this value must be monotonically
-         * increasing.
-         */
-        timestamp_t last_trusted_node_authorised_at;
-    };
-    Breadcrumb const &getBreadcrumb() const;
+    KeyEntry readKeyEntry(Fingerprint const &fingerprint) const;
 
     /**
-     * Write the given breadcrumb to the repository.
-     * The following invariants must be true before the call:
-     *   - the repository must be fully pruned with respect to the new node that will
-     *     become trusted as a consequence of the call
-     *     (i.e., as though by getBreadcrumb().untrusted_begin.prune()).
+     * keys/<fingerprint>, joined to the repository's path as given (so
+     * relative when it is).
+     */
+    std::filesystem::path keyEntryPath(Fingerprint const &fingerprint) const;
+
+    /** Whether keys/<fingerprint> exists, whatever it holds. */
+    bool keyEntryExists(Fingerprint const &fingerprint) const;
+
+    /**
+     * Writes entry to keys/<fingerprint> by a scratch write through
+     * temporary-file/ (design.md §9.2), durably (§4.4): a new slot, or a
+     * tombstone whose rename replaces its slot. Before the rename the file
+     * is as it was; after it, complete. Whether the entry may be written is
+     * the caller's to have checked (cryptographic-design.md §4).
+     */
+    void writeKeyEntry(Fingerprint const &fingerprint, KeyEntry const &entry);
+
+    /**
+     * The repository's initargs: the grammar identifier and the arguments,
+     * guaranteed non-empty. Throws std::runtime_error on a mirror with no
+     * source yet (no initargs, R13), which has none of its own.
+     */
+    InitArgs const &getInitArgs() const;
+
+    /**
+     * A mirror's receive completing its identity (design.md §9.2 step 2),
+     * each file by a scratch write, durably, in the order of creation
+     * ({concept:initiation-order}, §4.9): repository-uuid and keys/public
+     * (if given), each only if the mirror lacks it, then initargs. The
+     * mirror must have no source yet. The caller has checked that
+     * repositoryUuid and publicKeys are the mirror's where it has them,
+     * that initargs parse, and that publicKeys is given exactly when they
+     * enable encryption.
+     */
+    void adoptSource(InitArgs const &initArgs, std::optional<PublicKeys> const &publicKeys,
+                     Uuid const &repositoryUuid);
+
+    /** Whether mirror-config exists, whatever it holds (design.md §3.5). */
+    bool hasMirrorConfig() const;
+
+    /**
+     * The content of mirror-config: the grammar identifier and the stored
+     * arguments, unparsed (design.md §3.5). Throws std::runtime_error if it
+     * does not exist or is malformed.
+     */
+    MirrorConfig readMirrorConfig() const;
+
+    /**
+     * Replaces mirror-config whole by a scratch write through
+     * temporary-file/ (design.md §8.11, §9.2), durably (§4.4). The caller
+     * has checked the arguments, and that the file exists.
+     */
+    void writeMirrorConfig(MirrorConfig const &mirrorConfig);
+
+
+    /**
+     * The content of breadcrumb/cur, or nothing before the first breadcrumb
+     * write (design.md §3.4, R12). The breadcrumb records which nodes are
+     * trusted, its head (untrusted_begin - 1) and the head's alive-after
+     * set, and the time from which quarantine counts (§5.1). snapshot writes
+     * it as it finishes each node (§8.1); on a mirror the pruning routine
+     * writes it when HEAD moves (§6). It cannot be worked out again from
+     * snapshots/: once a node is pruned, a sender may offer a forged node
+     * under its number (design-rationale.md, "Why the breadcrumb is
+     * authoritative").
+     */
+    std::optional<Breadcrumb> const &getBreadcrumb() const;
+
+    /**
+     * Writes breadcrumb/cur, durably (design.md §3.4). The caller must already
+     * have made durable whatever the new breadcrumb depends on: its head,
+     * present with its whole Fenwick path (§4.4). Draws the new tag
+     * ({concept:breadcrumb-tag}) here, so that no caller can choose one, or
+     * forget it.
      */
     void writeBreadcrumb(Breadcrumb const &breadcrumb);
 
     /**
-     * Get the latest trusted node.
-     * The Controller must ensure that the repository always contains at least
-     * the tree::fenwick_path() from the returned node.
-     * Under normal circumstances, the repository shall also contain the full
-     * tree::alive_after() set. However, in some circumstances
-     * (in particular, if a previous attempt to take a snapshot failed after pruning
-     * but before taking the snapshot), only a subset of this set may be present,
-     * but this subset shall include at least the described tree::fenwick_path().
+     * The tag that the backend snapshot of the next node made carries in its
+     * name (design.md §3.2, {concept:breadcrumb-tag}): that of the breadcrumb
+     * in place, or, before there is one, the repository's uuid. A snapshot
+     * or a node under it was made since the breadcrumb was written, so by
+     * this repository, and by a run that did not finish (§8.1).
      */
-    std::optional<Node> getLatestTrustedNode() const
-    {
-        auto const node = getBreadcrumb().untrusted_begin;
-        return node == Node::initial_value() ? std::nullopt : std::optional{node};
-    }
-
-    std::pair<Node, timestamp_t> getNextSnapshotNodeAndTimestamp() const;
-
-    /**
-     * Returns the node of the next snapshot.
-     * Note that snapshots implicitly trust all nodes,
-     * and so this fast-forwards to the most recently taken node and then returns the
-     * next consecutive value.
-     */
-    Node getNextSnapshotNode() const;
+    Uuid nextNodeTag() const;
 
     bool nodeExists(Node const node) const;
 
+    /**
+     * Every node directory in snapshots/, whatever the breadcrumb says.
+     * Entries whose names are not canonical decimal, or are above
+     * tree::max_node, are ignored (design.md §2, §5.2).
+     */
+    NodeSet listNodeDirectories() const;
+
+    /**
+     * Empties temporary-snapshot/ completely (creating it if absent; design.md
+     * §2, §8.1 step 5), and starts a node there: its blob, created empty.
+     */
+    Scratch emptyTemporarySnapshot();
+
+    /**
+     * Removes temporary-snapshot/ and pending-deletion/, with whatever they
+     * hold: neither is ever part of the repository's meaning, and the next
+     * use of each discards it, unread, anyway (design.md §4.3). For what
+     * writes the breadcrumb before it deletes, the pruning routine (§6) and
+     * discard (§8.16), before that write: what an ingestion that ran out of
+     * space left of a blob, or a killed deletion of a node, would otherwise
+     * keep, on a full filesystem, the space that the breadcrumb needs, and
+     * nothing could be deleted to free any.
+     */
+    void discardScratch();
+
+    /**
+     * Creates incomplete-repository, which must not exist (O_EXCL), and makes
+     * it durable: the file, then the repository root's entry for it
+     * (design.md §4.4). Only snapshot-import of node 0 calls this.
+     */
+    void createIncompleteRepository(IncompleteRepository const &incompleteRepository);
+
+    /**
+     * The content of incomplete-repository, or nullopt if it does not exist.
+     * Throws if it exists but cannot be read or parsed.
+     */
+    std::optional<IncompleteRepository> tryReadIncompleteRepository() const;
+
+    /**
+     * Removes incomplete-repository, durably (an fsync of the repository
+     * root). Only snapshot-import of the export's last node calls this.
+     */
+    void removeIncompleteRepository();
+
     FdOwner createPayloadFdForReading(Node node) const;
 
+    /**
+     * Deletes node, which must be present, by one rename to pending-deletion/
+     * (design.md §4.2), durably. Nothing else: destroying a source's backend
+     * snapshot first is the caller's (§8.1).
+     */
     void deleteNode(Node node);
 
     /**
-     * Get the repository UUID.
-     * The only reason the repository has a UUID is to allow it to create snapshots
-     * with the guarantee that an identically identified snapshot shall only exist
-     * if the current repository already created the same snapshot.
-     * The UUID should not be used for other purposes.
-     * Note that it is possible for a repository to contain snapshots with a UUID
-     * different to its own; this happens when import repositories.
+     * The content of repository-uuid (design.md §3.1). It ties a mirror to
+     * its source (§4.9, §8.9), and is node 0's tag (nextNodeTag()).
      */
     Uuid getRepositoryUuid() const;
+
+    /**
+     * Whether repository-uuid exists: in a mirror, whether it is tied to
+     * its source (design.md §4.9).
+     */
+    bool hasRepositoryUuid() const;
+
+    /**
+     * Makes durable every node's arrival and departure, whatever run made it:
+     * an fsync of snapshots/ and of the repository. For send, before it reads
+     * the nodes: what a mirror has been sent, no power loss may take from
+     * its sender (design.md §4.4, §8.9). Changes nothing, and is allowed on a
+     * repository that can only be read.
+     */
+    void syncNodes() const;
+
+    /**
+     * Throws CorruptRepository unless what init and init-mirror create for
+     * every repository is there (design.md §2): the directories snapshots/,
+     * keys/ and breadcrumb/. For
+     * verify (§8.15); every other command meets their absence where it
+     * needs them, one that may write as it opens the repository
+     * (syncDirectories()).
+     */
+    void checkLayout() const;
+
+    /**
+     * Whether initargs exist: in a mirror, whether it has a source, its
+     * identity complete (design.md §4.9, R13).
+     */
+    bool hasSource() const;
+
+    /**
+     * The repository lock, held for this instance's lifetime (empty with
+     * Locking::nolock). Passed to the
+     * BackendDriver methods that start processes, which alone keep it across
+     * exec (design.md §4.1).
+     */
+    RepositoryLock const &getLock() const;
 
     // Conflicted about exposing this.
     // It should never be used to by-pass RepositoryStructure,
     // but it's useful for printing debugging messages, etc.
     std::filesystem::path const &getRepository() const;
 
-    static void storeKeyPair(std::filesystem::path const &repository_path,
-                             KeyPair const &keyPair);
-
     RepositoryStructure() = delete;
     RepositoryStructure(RepositoryStructure const &) = delete;
     RepositoryStructure(RepositoryStructure &&) = default;
 
     /**
+     * Who is opening the repository. Every command refuses a repository
+     * holding incomplete-repository except snapshot-import (design.md §4.6);
+     * snapshot and snapshot-import, which add nodes by other means than
+     * receive, refuse one holding mirror-config (§4.8).
+     */
+    enum class OpenFor { ordinaryCommand, snapshot, snapshotImport };
+
+    /**
+     * How a command may use the repository it opens (design.md §4.1): reading
+     * if it never changes it, writing if it may.
+     */
+    enum class Access { reading, writing };
+
+    /**
+     * Whether the repository is locked (design.md §4.1). nolock is the
+     * user's assertion, given as nolock=true or nolock=even-when-writing,
+     * that nothing else uses the repository meanwhile; the caller sees to
+     * which value a command accepts.
+     */
+    enum class Locking { lock, nolock };
+
+    /**
      * Constructor.
      * Only a single RepositoryStructure instance should exist at any point in time
      * for a given repository.
+     * First of all, refuses a directory whose diffmonger-version is missing or
+     * does not hold this build's protocol version, before taking the lock or
+     * touching anything (design.md §4.0). Then, unless locking is
+     * Locking::nolock, takes the lock, an exclusive flock on the repository
+     * directory opened read-only (§4.1), waiting for any holder, and calling
+     * sayWaiting first, once, if there is one, never otherwise; with
+     * Locking::nolock, nothing is locked.
+     * Then refuses a repository holding incomplete-repository
+     * unless openFor is OpenFor::snapshotImport (design.md §4.6); then, for
+     * snapshot and snapshot-import, one holding mirror-config (§4.8). Then,
+     * for Access::writing, makes durable whatever a run killed before its
+     * fsync renamed (syncDirectories()), so that the command can build on all
+     * that it finds. Reads initargs if the file exists (in a mirror with no
+     * source yet it does not, R13), and the breadcrumb.
      */
-    RepositoryStructure(std::filesystem::path const &repository);
+    RepositoryStructure(std::filesystem::path const &repository,
+                        Access access,
+                        OpenFor openFor,
+                        Locking locking,
+                        std::function<void()> const &sayWaiting);
 
     RepositoryStructure &operator=(RepositoryStructure const &) = delete;
     RepositoryStructure &operator=(RepositoryStructure &&) = default;
 
     ~RepositoryStructure();
 
-    static RepositoryStructure createRepository(std::filesystem::path const &repository_path,
-                                                Uuid const &repositoryStructureFormatUuid,
-                                                std::vector<std::string> const &initargs);
+    /**
+     * init (design.md §8.6): diffmonger-version records this build's protocol
+     * version and driver (§3.1). With key (encryption enabled;
+     * checked valid by the caller), writes keys/public and the first slot
+     * before diffmonger-version (cryptographic-design.md §5.1).
+     */
+    static void createRepository(std::filesystem::path const &repository_path,
+                                 InitArgs const &initArgs,
+                                 RepositoryKey const *key);
+
+    /**
+     * init-mirror (design.md §8.7): the layout init makes, without
+     * repository-uuid, initargs or keys, and with mirror-config, whose
+     * arguments the caller has checked.
+     */
+    static void createMirror(std::filesystem::path const &repository_path,
+                             MirrorConfig const &mirrorConfig);
 
 protected:
     std::filesystem::path pathForNode(Node const node) const;
-    std::expected<NodeEntry, std::system_error>
-    tryGetEncodedSnapshotId2(Node const node) const;
+
+    /**
+     * A scratch write (design.md §9.2) of a record, with its checksum
+     * ({concept:file-checksum}), to relative, a path within the repository.
+     */
+    void scratchWrite(std::filesystem::path const &relative, std::span<std::byte const> record);
 private:
     /**
-     * Lockfile fd, upon which a F_OFD_SETLK lock is obtain
-     * (locks for the duration of the fd being held).
-     * Every RepositoryStructure instance obtains a lock, including read-only operations.
-     * While there's no reason overlapping read-only operations couldn't be supported,
-     * it would increase code complexity for the sake of supporting an exceedingly rare
-     * use case.
+     * Makes durable every rename by which an entry of the repository has come
+     * or gone (design.md §4.4): an fsync of each directory that such renames
+     * change. A run killed between a rename and its fsync leaves one that the
+     * next run sees and a power loss can undo. Every run syncs each of its
+     * renames before the next, so there is at most one, and the order of these
+     * fsyncs does not matter.
      */
-    FdOwner lockfd;
+    void syncDirectories() const;
+
+    /**
+     * The repository directory, opened read-only, on which an exclusive
+     * flock is held (design.md §4.1), for as long as the fd is open; empty
+     * with Locking::nolock. The lock is exclusive, readers included:
+     * overlapping readers would add complexity for an exceedingly rare use.
+     */
+    RepositoryLock lock;
     std::filesystem::path repository;
-    Uuid repositoryStructureFormatUuid;
-    std::vector<std::string> initargs;
-    Breadcrumb breadcrumb;
-    std::shared_ptr<TemporarySnapshot::Impl> temporarySnapshotImpl;
+    /**
+     * None in a mirror with no source yet (R13). Read whenever the file
+     * exists, which it does only complete (design.md §4.9).
+     */
+    std::optional<InitArgs> initArgs;
+    std::optional<Breadcrumb> breadcrumb;
+    std::optional<Uuid> breadcrumbTag; // present exactly when breadcrumb is
 };
 
 
-namespace serialisation {
-template <>
-struct Codec<RepositoryStructure::NodeEntry>
-{
-    static void serialise(Serialiser &serialiser,
-                          RepositoryStructure::NodeEntry const &nodeEntry);
-
-    static RepositoryStructure::NodeEntry
-    deserialise(Deserialiser &deserialiser);
-};
-}
 
 }
 

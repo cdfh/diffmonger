@@ -2,27 +2,29 @@
 #define DIFFMONGER_UTIL_PARSER_HPP
 
 #include <diffmonger/util/misc.hpp>
+#include <diffmonger/util/parser/Syntax.hpp>
 
 #include <variant>
 #include <map>
 #include <string>
 #include <string_view>
 #include <memory>
-#include <optional>
 #include <vector>
-#include <charconv>
 #include <span>
 #include <cassert>
 #include <algorithm>
 #include <stdexcept>
-#include <type_traits>
 #include <ranges>
 #include <iomanip>
 #include <utility>
-#include <filesystem>
+#include <sstream>
 
-// Command line argument parser with source-of-truth generated documentation.
-// Unlikely most AST parsers, which use a stateless visitor pattern,
+// Command line argument parser: the commands and parameters of a command
+// tree, and the parser that reads a command line into them. It holds no
+// documentation: the parameters' processors are in Parameters.hpp, and a
+// tree's documentation (its help pages) in Documenter.hpp, whose commands
+// and parameters are those of this header with documentation added.
+// Unlike most AST parsers, which use a stateless visitor pattern,
 // the current framework uses a stateful visitor pattern
 // (i.e., nodes hold state that evolves during parsing).
 // The object graph is ephemeral: the client generates it for a single operation
@@ -32,35 +34,21 @@
 
 namespace diffmonger
 {
+class Command;
+
+/**
+ * An error in the command line. command, when known, is the deepest command
+ * reached when it was found, whose help an error message can point to.
+ */
 class argument_error : public std::runtime_error
 {
 public:
-    using std::runtime_error::runtime_error;
+    explicit argument_error(std::string const &what, Command const *command = nullptr)
+        : std::runtime_error(what), command(command)
+    {}
+
+    Command const *command;
 };
-
-void intersperse_quoted(auto const &values,
-                        auto const &separator,
-                        auto &out,
-                        char quote = '"',
-                        char escape = '\\')
-{
-    bool first = true;
-    for (auto const &val : values) {
-        if (!first)
-            out << separator;
-        else
-            first = false;
-
-        // Use std::quoted for proper quoting and escaping
-        out << std::quoted(val, quote, escape);
-    }
-}
-
-namespace parser {
-static auto constexpr keyValueSeparator = std::string_view("=");
-static auto constexpr appendToken = std::string_view("+");
-static auto constexpr assignToken = std::string_view(":");
-}
 
 class Parameter
 {
@@ -85,8 +73,6 @@ public:
     Parameter &operator=(Parameter const &) = delete;
     Parameter &operator=(Parameter &&) = delete;
 
-    virtual std::string_view getDocumentation() const = 0;
-    virtual std::vector<std::string> getConstraints() const = 0;
     virtual void check() const = 0;
 
     virtual void set(std::vector<std::string_view>) = 0;
@@ -131,22 +117,23 @@ class Command
                 { return *propagate_const_ptr(pair.second); });
     }
 
-    static auto &_root(auto &&self)
+    static auto &_root(auto &self)
     {
-        auto *parent = &self.parent;
-        while (parent->parent)
-            parent = parent->parent;
-        return parent;
+        auto *command = &self;
+        while (command->parent)
+            command = command->parent;
+        return *command;
     }
 public:
-    Command(Parent const &parent, std::string name)
-        : name(std::move(name)), parent(parent.value)
+    Command(Parent const &parent, std::string name_)
+        : name(std::move(name_)), parent(parent.value)
     {
         using namespace parser;
         if (name.contains(keyValueSeparator)
             || name.contains(assignToken)
-            || name.contains(appendToken))
-            throw argument_error("Invalid name: " + name);
+            || name.contains(appendToken)
+            || name == helpWord)
+            throw std::logic_error("Invalid command name: " + name);
     }
 
     // The implementation extensively assumes that Commands are memory-stationary;
@@ -156,6 +143,11 @@ public:
     Command &operator=(Command const &) = delete;
     Command &operator=(Command &&) = delete;
 
+    /**
+     * Adds the subcommand T, made from its parent and params, the first of
+     * which is normally its name (Command's constructor takes the name after
+     * the parent).
+     */
     template <typename T, typename Self, typename ...Params>
     static T &emplaceSubCommand(Self &self, Params && ...params)
     {
@@ -186,12 +178,12 @@ public:
     Parameter const *lookupParameter(std::string_view key) const
     { return _lookup(key, parameters); }
 
-    virtual std::string_view getSelfDocumentation() const = 0;
-
     template <typename T>
     T &addParameter(std::unique_ptr<T> parameter)
     {
         std::string_view const key = parameter->name;
+        if (key == parser::helpWord)
+            throw std::logic_error("Invalid parameter name: " + parameter->name);
         auto *ptr = parameter.get();
         auto [it, success] = parameters.try_emplace(key, std::move(parameter));
         if (!success)
@@ -217,6 +209,19 @@ public:
 
     Command const *getMaybeParent() const { return parent; }
 
+    /** The root of the tree this command is in: itself, if it has no parent. */
+    Command &root() { return _root(*this); }
+    Command const &root() const { return _root(*this); }
+
+    /** The names of the commands from the root down to this one. */
+    std::vector<std::string_view> path() const
+    {
+        std::vector<std::string_view> out;
+        for (Command const *c = this; c; c = c->parent)
+            out.insert(out.begin(), c->name);
+        return out;
+    }
+
     // If called, then it's called before before_subcommand() or execute().
     virtual void unrecognisedParameters(
         std::map<std::string_view, std::vector<std::string_view>> unrecognised_params)
@@ -228,22 +233,29 @@ public:
                  std::quoted(pair.first)).str());
     }
 
-    // Called upon starting a parsing traversal on the given command.
-    // Then intention for this callback is that it affords the command the opportunity
-    // to check it's parent command was given the options necessary for the current command.
-    // This functionality could also be implemented with the finalise() callback,
-    // but using initiate() has benefits if the finalisation logic is subcommand dependent.
-    // While it's perfectly possible to switch() on the reference given to finalise(),
-    // using initiate() eliminates the branching and allows for more deterministic
-    // code paths. The reason finalise() is also supported is because it is more convenient
-    // in those cases where the finalisation logic isn't dependent upon the subcommand.
-    virtual void on_enter() {}
-    // Finalise.
+    // Called in the second pass (Parser), once this command's parameters are
+    // set and checked, with the next command, before that one's are.
     virtual void before_subcommand(Command &subcommand) { (void) subcommand; }
     // Called in place of before_subcommand() if this is the final subcommand.
     virtual void execute()
     {
         throw argument_error("Subcommand expected");
+    }
+
+    /**
+     * Called by the parser, in place of everything else, when the command
+     * line asks for the page of asked (asked help): by default passed to the
+     * parent, and at the root refused, as an argument_error. A root that
+     * shows pages overrides it; one that parses stored arguments does not,
+     * so that there help fails as anything else that does not parse would
+     * (design.md §4.14).
+     */
+    virtual void showHelp(Command const &asked)
+    {
+        if (parent)
+            parent->showHelp(asked);
+        else
+            throw argument_error("help is not available here", &asked);
     }
 
     virtual ~Command() = default;
@@ -259,15 +271,15 @@ private:
 
     Command * const parent;
 
-    // The keys are owned by their respective Command/Parameter objects,
-    // which are memory stable (i.e., due to being owned as std::unique_ptrs),
-    // and which have the key values as const members.
+    // Each key is a view of the name of the Command or Parameter that its own
+    // entry owns. The name is a const member, and the object is memory stable
+    // (it is owned by a std::unique_ptr), so a key is valid for as long as
+    // its entry holds its object: nothing may take the object out of an entry
+    // and leave the entry in its map.
     // While there is an argument for changing to std::string to avoid risk of future
     // memory safety issues, there is no meaningful benefit:
-    // the value type (VariantT) necessarily contains pointers to the respective
-    // Command/Parameter objects, so if the string_view is unsafe, so is the value type.
-    // Important: the map needs to be declared _after_ both subcommands and parameters
-    // to ensure the map gets destroyed first, theyerby avoiding lifetime issues.
+    // each entry holds a pointer to the very object its key views,
+    // so if the string_view is unsafe, so is the value.
     std::map<std::string_view, std::unique_ptr<Command>> subcommands;
     std::map<std::string_view, std::unique_ptr<Parameter>> parameters;
 };
@@ -291,340 +303,12 @@ public:
 };
 
 
-namespace parameter {
-
-// Not worth having a base class; more fiddly than it's worth.
-// Could also "if constexpr" on the Type within the definitions,
-// but the return type of get() depends upon Type, and so the code
-// would be mildly harder to interpret.
-template <typename Type, typename T>
-class Storage;
-
-template <typename T>
-class Storage<Parameter::Required, T>
-{
-public:
-    using value_type = T;
-
-    template <typename U>
-    void set(U &&value) { this->value.emplace(std::forward<U>(value)); }
-
-    T const &get() const { return _get(*this); }
-    T &get() { return _get(*this); }
-private:
-    static auto &_get(auto &self)
-    {
-        if (self.value)
-            return self.value.value();
-        else
-            throw argument_error("Required value not given");
-    }
-
-    std::optional<T> value;
-};
-
-template <typename T>
-class Storage<Parameter::Defaulted, T>
-{
-public:
-    using value_type = T;
-
-    template <typename U>
-    Storage(U &&initial_value)
-        : value(std::forward<U>(initial_value))
-    {}
-
-    template <typename U>
-    void set(U &&value) { this->value.emplace(std::forward<U>(value)); }
-
-    T const &get() const { return _get(*this); }
-    T &get() { return _get(*this); }
-private:
-    static auto &_get(auto &self)
-    {
-        assert(self.value);
-        return self.value.value();
-    }
-    std::optional<T> value;
-};
-
-template <typename T>
-class Storage<Parameter::Optional, T>
-{
-public:
-    using value_type = T;
-
-    template <typename U>
-    void set(U &&value) { this->value.emplace(std::forward<U>(value)); }
-    // These methods exist just to provide type-polymorphic access to value.
-    // Otherwise, value could just be made public.
-    std::optional<T> const &get() const { return value; }
-    std::optional<T> &get() { return value; }
-private:
-    std::optional<T> value;
-};
-
-class Scalar
-{
-public:
-    template <typename T>
-    auto process(T &&args) const
-    {
-        if (std::as_const(args).size() != 1)
-            throw argument_error("Wrong number of args");
-        else
-            return front(std::forward<T>(args));
-    }
-
-    auto describe() const
-    {
-        return "Scalar";
-    }
-
-private:
-    template <typename T>
-    static auto front(T const &x)
-    { return x.front(); }
-
-    template <typename T>
-    static auto front(T &&x)
-    { return std::move(std::forward<T>(x).front()); }
-};
-
-class Vector
-{
-public:
-    // Note: {in} may be both vector<string_view> and vector<string>.
-    // This is because it may come from the command line arguments (string_view case),
-    // or it may come from a defaulted_value (string case).
-    std::vector<std::string> process(auto &&in) const
-    {
-        std::vector<std::string> out;
-        for (auto const &x: in)
-            out.emplace_back(x);
-        return out;
-    }
-
-    auto describe() const
-    {
-        return "Vector";
-    }
-};
-
-template <typename T=int64_t>
-struct Integer
-{
-    T process(std::string_view const arg) const
-    {
-        T out{};
-        if (std::from_chars(arg.begin(), arg.end(), out).ec != std::errc{})
-            throw argument_error(std::string{"invalid number: "}.append(arg));
-
-        return out;
-    }
-
-    auto describe() const
-    {
-        return "Integer";
-    }
-};
-
-struct NonNegative
-{
-    auto process(auto const x) const
-    {
-        if (x < 0)
-            throw argument_error(
-                std::string("negative value: ").append(std::to_string(x)));
-        else
-            return std::make_unsigned_t<decltype(x)>(x);
-    }
-
-    auto describe() const
-    {
-        return "Non-negative";
-    }
-};
-
-template <typename T>
-struct Choice
-{
-    using result_type = std::pair<std::string const &, T const &>;
-    using MapT = std::map<std::string, T, std::less<>>;
-
-    MapT map;
-
-    Choice(MapT map)
-        : map(std::move(map))
-    {}
-
-    result_type process(std::string_view const arg) const
-    {
-        auto const it = map.find(arg);
-
-        if (it == map.end())
-            throw argument_error(
-                (std::stringstream{} << "invalid value for choice: " <<
-                 std::quoted(arg)).str());
-        else
-            return {it->first, it->second};
-    }
-
-    auto describe() const
-    {
-        std::ostringstream ss;
-        ss << "Choice of: ";
-        intersperse_quoted(
-            map |
-            std::views::transform([] (auto &pair) { return pair.first; }),
-            ", ",
-            ss);
-        ss << ".";
-        return std::move(ss).str();
-    }
-};
-
-struct ExistingFile
-{
-    auto process(std::filesystem::path x) const
-    {
-        if (std::filesystem::exists(x))
-            throw std::runtime_error(
-                std::string("File does not exist: ").append(x.native()));
-        else
-            return x;
-    }
-
-    auto describe() const
-    {
-        return "Path to an existing file";
-    }
-};
-
-struct Boolean : Choice<bool>
-{
-    Boolean() : Choice<bool>(MapT{{"true", true}, {"false", false}})
-    {}
-    bool process(auto &&arg) const
-    {
-        return Choice::process(std::forward<decltype(arg)>(arg)).second;
-    }
-};
-
-namespace detail {
-
-template <int I, typename Arg, typename ...Classes>
-inline auto process(Arg &&value, std::tuple<Classes...> const &chain)
-{
-    if constexpr (I == std::tuple_size_v<std::tuple<Classes...>>)
-        return std::forward<Arg>(value);
-    else
-        return process<I + 1>(std::get<I>(chain).process(std::forward<Arg>(value)), chain);
-}
-}
-
-template <typename Type, typename T, typename ...Classes>
-struct ParameterHelper : Parameter
-{
-    using Chain = std::tuple<Classes...>;
-    using Storage_ = Storage<Type, T>;
-    using value_type = T;
-
-    ParameterHelper(
-        Type type,
-        std::string name,
-        std::string documentation)
-        : ParameterHelper(std::move(type),
-                          std::move(name),
-                          std::move(documentation),
-                          Chain{})
-    {
-    }
-
-    ParameterHelper(
-        std::string name,
-        std::string documentation)
-        : ParameterHelper(Type{},
-                          std::move(name),
-                          std::move(documentation),
-                          Chain{})
-    {
-    }
-
-    template <typename Type_, typename Chain_>
-    ParameterHelper(
-        Type_ &&type,
-        std::string name,
-        std::string documentation,
-        Chain_ &&chain_)
-        : Parameter(std::move(name), Parameter::VariantT{std::forward<Type_>(type)}),
-          chain(std::forward<Chain_>(chain_)),
-          documentation(std::move(documentation)),
-          storage(
-              [&]
-              {
-                  if constexpr (std::is_same_v<std::decay_t<Type_>, Parameter::Defaulted>)
-                      return Storage<Type_, value_type>{
-                          detail::process<0>(
-                              std::get<Parameter::Defaulted>(Parameter::type).defaultValue,
-                              this->chain)};
-                  else
-                      return Storage<Type_, value_type>{};
-              }())
-    {
-    }
-
-    std::string_view getDocumentation() const override
-    {
-        return documentation;
-    }
-
-    void set(std::vector<std::string_view> values) override
-    {
-        storage.set(detail::process<0>(std::move(values), chain));
-    }
-
-    std::vector<std::string> getConstraints() const override
-    {
-        std::vector<std::string> out;
-        std::apply(
-            [&](auto const&... funcs) { (..., out.push_back(funcs.describe())); },
-            chain);
-        return out;
-    }
-
-    void check() const override { get(); }
-
-    auto &get() { return _get(*this); }
-    auto &get() const { return _get(*this); }
-
-private:
-    Chain chain;
-    std::string documentation;
-    Storage_ storage;
-
-    static auto &_get(auto &&self)
-    {
-        try
-        {
-            return self.storage.get();
-        } catch (argument_error const &e)
-        {
-            throw argument_error(std::string("Regarding parameter ")
-                                     .append(self.name).append(": ")
-                                     .append(e.what()));
-        }
-    }
-};
-
-}
-
 /* Syntax is (eBNF):
  *
  *   argv = subcommandargv { <$> subcommandargv }
  *   subcommandargv = subcommandname { <$> param }
  *   param = paramname paramvalue
- *   paramvalue = ":" [assignvalue] { <$> assignvalue }
+ *   paramvalue = ":" [assignvalue { <$> assignvalue }]
  *              | "=" value { <$> assignvalue }
  *              | "+=" value
  *   assignvalue = "=" value
@@ -695,6 +379,18 @@ class Parser
         out << ">>" << param.name;
     }
 
+    static std::string contextual(Command const &command, Parameter const *const param,
+                                  std::string_view const what)
+    {
+        std::ostringstream ss;
+        ss << "Error while processing ";
+        param
+            ? contextstr(command, *param, ss)
+            : contextstr(command, ss);
+        ss << ": " << what;
+        return std::move(ss).str();
+    }
+
     template <typename F>
     static auto with_context(Command const &command, Parameter const *param, F &&f)
     {
@@ -702,30 +398,17 @@ class Parser
             return f();
         } catch (argument_error const &e)
         {
-            std::ostringstream ss;
-            ss << "Error while processing ";
-            param
-                ? contextstr(command, *param, ss)
-                : contextstr(command, ss);
-            ss << ": " << e.what();
-            throw argument_error(std::move(ss).str());
+            throw argument_error(contextual(command, param, e.what()),
+                                 e.command ? e.command : &command);
         }
     }
 
-    static auto with_contextual_error(
-        Command const &command,
-        Parameter const * const param,
-        std::string_view const str)
-    {
-        std::ostringstream ss;
-        ss << "Error while processing ";
-        param
-            ? contextstr(command, *param, ss)
-            : contextstr(command, ss);
-        ss << ": " << str;
-        throw argument_error(std::move(ss).str());
-    }
-
+    /**
+     * The command's parameters set from what was given, and checked: first
+     * every value given (so that a value refused, nolock=true on a command
+     * that writes, say, is reported before anything else), then any
+     * parameter the command does not have, then the required ones missing.
+     */
     static void finalise(Command &command,
                          std::map<std::string_view, std::vector<std::string_view>> &map)
     {
@@ -737,36 +420,43 @@ class Parser
                     auto const nodehandle = map.extract(parameter.name);
                     if (!nodehandle.empty())
                         parameter.set(std::move(nodehandle.mapped()));
-                    parameter.check();
                 });
 
         with_context(
             command, nullptr,
             [&] { command.unrecognisedParameters(std::move(map)); });
-
         map = {};
+
+        for (auto &parameter: command.getParameters())
+            with_context(command, &parameter, [&] { parameter.check(); });
     }
-public:
-    static void parse(
-        Command *actionableCommand,
-        // Excluding settableCommand->getName().
-        std::span<std::string_view const> args)
+    /**
+     * One unit of a command line as the grammar above reads it: a command
+     * word, or a parameter, assigned (name=…, name:…) or appended to
+     * (name+=…), with its values; and the elements of argv it spans.
+     */
+    struct Item
+    {
+        enum class Kind { command, assign, append };
+        Kind kind;
+        std::string_view name;
+        std::vector<std::string_view> values;
+        std::span<std::string_view const> elements;
+    };
+
+    /**
+     * argv (without the root's name) read by the grammar, each Item given
+     * to each in turn: the one reading of the grammar, shared by the first
+     * pass and filter().
+     */
+    static void read(std::span<std::string_view const> const args, auto &&each)
     {
         using namespace parser;
-
-        if (!actionableCommand)
-            throw std::logic_error("parse() given nullptr");
-
-        with_context(*actionableCommand, nullptr,
-                     [&] { actionableCommand->on_enter(); });
-
-        std::map<std::string_view, std::vector<std::string_view>> keyValues;
 
         auto cur = args.begin();
         while (cur != args.end())
         {
-            assert(actionableCommand);
-
+            auto const first = cur;
             auto const it = std::search(cur->begin(), cur->end(),
                                         keyValueSeparator.begin(),
                                         keyValueSeparator.end());
@@ -776,221 +466,196 @@ public:
 
             bool const endsWithAssignToken = keyAndMaybeToken.ends_with(assignToken);
 
+            Item item;
             if ((it == cur->end()) && !endsWithAssignToken)
             { // cur is a command.
-                Command *const nextActionableCommand =
-                    actionableCommand->lookupCommand(keyAndMaybeToken);
-
-                if (!nextActionableCommand)
-                    with_contextual_error(
-                        *actionableCommand, nullptr,
-                        (std::stringstream{}
-                        << "Unrecognised command: "
-                        << std::quoted(keyAndMaybeToken)).str());
-
-                finalise(*actionableCommand, keyValues);
-
-                with_context(
-                    *actionableCommand, nullptr,
-                    [&]
-                    {
-                        actionableCommand->before_subcommand(*nextActionableCommand);
-                    });
-
-                actionableCommand = nextActionableCommand;
-
-                with_context(*actionableCommand, nullptr,
-                             [&] { actionableCommand->on_enter(); });
-
+                item = {Item::Kind::command, keyAndMaybeToken, {}, {}};
+                ++cur;
+            } else if (keyAndMaybeToken.ends_with(appendToken))
+            { // Appending, not assigning; "paramxyz+=..."
+                item = {Item::Kind::append,
+                        {keyAndMaybeToken.begin(), keyAndMaybeToken.end() - appendToken.length()},
+                        {{it + keyValueSeparator.length(), cur->end()}}, {}};
                 ++cur;
             } else
-            { // '=' present; cur is a parameter.
-                // Either "paramxyz=...", "paramxyz:=...", or "paramxyz+=..."
-
-                if (keyAndMaybeToken.ends_with(appendToken))
-                { // Appending, not assigning; "paramxyz+=..."
-                    std::string_view const key{keyAndMaybeToken.begin(),
-                                               keyAndMaybeToken.end() - appendToken.length()};
-                    auto [valuesit, _] = keyValues.try_emplace(key);
-                    valuesit->second.emplace_back(it + keyValueSeparator.length(),
-                                                  cur->end());
+            { // Assigning: "paramxyz=...", "paramxyz:=..." or "paramxyz:".
+                item = {Item::Kind::assign,
+                        {cur->begin(), it - (endsWithAssignToken ? assignToken.length() : 0)},
+                        {}, {}};
+                // Any values present?
+                if (it == cur->end())
                     ++cur;
-                } else
-                { // Assigning, not appending.
-                    std::string_view const key{
-                        cur->begin(), it - (endsWithAssignToken ? assignToken.length() : 0)};
-                    auto [valuesit, _] = keyValues.try_emplace(key);
-                    auto &values = valuesit->second;
+                else
+                { // Values present.
+                    // Note: no need to check bounds when incrementing by
+                    // keyValueSeparator.length():
+                    // we already know keyValueSeparator present.
+                    item.values.emplace_back(it + keyValueSeparator.length(), cur->end());
 
-                    values.clear();
-
-                    // Any values present?
-                    if (it == cur->end())
-                        ++cur;
-                    else
-                    { // Values present.
-                        // Note: no need to check bounds when incrementing by
-                        // keyValueSeparator.length():
-                        // we already know keyValueSeparator present.
-                        values.emplace_back(it + keyValueSeparator.length(), cur->end());
-
-                        for (++cur; cur != args.end(); ++cur)
-                        {
-                            if (cur->starts_with(keyValueSeparator))
-                                // Note: no need to check bounds when incrementing by
-                                // keyValueSeparator.length():
-                                // starts_with() guarantees we won't run off the end...
-                                values.emplace_back(cur->begin() + keyValueSeparator.length(),
-                                                    cur->end());
-                            else
-                                // cur is the next key.
-                                break;
-                        }
-                    }
+                    // Each following element that begins with "=" is one more
+                    // value; starts_with() guarantees we won't run off the end.
+                    for (++cur; cur != args.end() && cur->starts_with(keyValueSeparator); ++cur)
+                        item.values.emplace_back(cur->begin() + keyValueSeparator.length(),
+                                                 cur->end());
                 }
-            } // <-- else
+            }
             // Invariant: cur is the next key (or args.end()).
-        } // <-- while
-
-        finalise(*actionableCommand, keyValues);
-
-        with_context(
-            *actionableCommand, nullptr,
-            [&] { actionableCommand->execute(); });
+            item.elements = {first, cur};
+            each(item);
+        }
     }
-};
 
-inline void parse(Command &command,
-                  // Ignores argc[0].
-                  int argc, char const *const *const argv)
-{
-    std::vector<std::string_view> args;
-    for (int i=1; i != argc; ++i)
-        args.push_back(argv[i]);
-
-    Parser::parse(&command, args);
-}
-
-namespace documenter {
-
-class Indenter
-{
-public:
-    Indenter(int level = 0, int nindents = 2)
-        : level(level), nindents(nindents)
-    {}
-
-    Indenter(Indenter const &) = default;
-
-    auto &append(std::string &out) const
+    /** A command of a command line, with the parameters given to it. */
+    struct Entered
     {
-        for (int i=0, n = level*nindents; i != n; ++i)
-            out.push_back(' ');
+        Command *command;
+        std::map<std::string_view, std::vector<std::string_view>> parameters;
+    };
+
+    /** A command line, split by the first pass: never empty, the root first. */
+    using Chain = std::vector<Entered>;
+
+    /** What the first pass gives: the chain, and whether it ends in help. */
+    struct Split
+    {
+        Chain chain;
+        bool help = false;
+    };
+
+    /**
+     * The first pass: argv (without the root's name) split into the chain of
+     * commands it names, each with the parameters given to it, as the
+     * grammar above defines. Every command word is looked up among the
+     * subcommands of the one before it, and one that is not there throws
+     * argument_error. The word help where a command word is expected ends
+     * the command line, and anything after it throws, pointing to the page
+     * probably meant. Nothing is called on any command,
+     * and no parameter name is checked: that is the second pass's.
+     */
+    static Split split(Command *root, std::span<std::string_view const> args)
+    {
+        if (!root)
+            throw std::logic_error("split() given nullptr");
+
+        Split out{{{root, {}}}};
+        read(args, [&](Item const &item)
+        {
+            Command *const command = out.chain.back().command;
+            if (out.help)
+            {
+                // diffmonger help snapshot: snapshot's page was meant.
+                Command const *const meant = item.kind == Item::Kind::command
+                    ? command->lookupCommand(item.name) : nullptr;
+                throw argument_error(
+                    contextual(*command, nullptr,
+                               (std::stringstream{}
+                                << "help ends the command line, but "
+                                << std::quoted(item.elements.front()) << " follows it").str()),
+                    meant ? meant : command);
+            }
+
+            auto &parameters = out.chain.back().parameters;
+            switch (item.kind)
+            {
+            case Item::Kind::command:
+                if (item.name == parser::helpWord)
+                    out.help = true;
+                else if (Command *const next = command->lookupCommand(item.name))
+                    out.chain.push_back({next, {}});
+                else
+                    throw argument_error(
+                        contextual(*command, nullptr,
+                                   (std::stringstream{}
+                                    << "Unrecognised command: "
+                                    << std::quoted(item.name)).str()),
+                        command);
+                break;
+            case Item::Kind::assign:
+                parameters[item.name] = item.values;
+                break;
+            case Item::Kind::append:
+                std::ranges::copy(item.values, std::back_inserter(parameters[item.name]));
+                break;
+            }
+        });
         return out;
     }
 
-    void appendAndIndentNewlines(std::string_view str, std::string &out) const
+    /**
+     * The second pass: for each command of the chain in turn, its parameters
+     * are set and checked, and those it does not have refused (finalise());
+     * then before_subcommand() is called with the next command, or, for the
+     * last, execute().
+     */
+    static void run(Chain &chain)
     {
-        auto const end = str.end();
-        auto it = str.begin();
-        while (it != end)
+        assert(!chain.empty());
+        for (auto entered = chain.begin(); entered != chain.end(); ++entered)
         {
-            auto next = std::find(it, end, '\n');
-            std::string_view postfix;
-            if (next != end)
-                ++next;
-            else
-                // Add a trailing \n only if documentation didn't already end in one.
-                postfix = "\n";
-            append(out).append(std::string_view(it, next)).append(postfix);
-            it = next;
+            Command &command = *entered->command;
+            finalise(command, entered->parameters);
+            with_context(
+                command, nullptr,
+                [&]
+                {
+                    if (entered + 1 != chain.end())
+                        command.before_subcommand(*(entered + 1)->command);
+                    else
+                        command.execute();
+                });
         }
     }
 
-    Indenter next() const
+public:
+    /**
+     * Both passes, one after the other; or, if the command line asks for
+     * help, the first, then showHelp() on the command whose page is asked
+     * for, and nothing else: no parameter set or checked, no command entered
+     * or run (design.md §4.14).
+     */
+    static void parse(
+        Command *root,
+        // Excluding root->name.
+        std::span<std::string_view const> args)
     {
-        return { level + 1, nindents };
+        auto [chain, helpAsked] = split(root, args);
+        if (helpAsked)
+        {
+            Command &asked = *chain.back().command;
+            asked.showHelp(asked);
+        }
+        else
+            run(chain);
     }
 
-    auto withIndentation(auto &&f) const
+    /**
+     * argv (without the root's name) less the elements of the parameters
+     * named in drop, each by its path: the root's name, the commands down
+     * to it, then its own name ({"diffmonger-zfs", "init", "R"}). The
+     * command line is read by the grammar, as the first pass reads it, and
+     * every other element is kept, unchanged and in order (design.md §3.1).
+     * Meant for a command line that has been parsed: it looks nothing up.
+     */
+    static std::vector<std::string> filter(
+        Command const &root,
+        std::span<std::string_view const> args,
+        std::span<std::vector<std::string_view> const> drop)
     {
-        return std::forward<decltype(f)>(f)(next());
-    }
-private:
-    int level;
-    int nindents;
-};
-
-inline void document(Parameter const &parameter, Indenter indenter, std::string &out)
-{
-    indenter.append(out).append(parameter.name).append(":\n");
-    indenter.withIndentation([&] (auto indenter)
-    {
-        struct Visitor
+        std::vector<std::string_view> path{root.name};
+        std::vector<std::string> out;
+        read(args, [&](Item const &item)
         {
-            std::string &out;
-            void operator()(Parameter::Required) const
-            {
-                out.append("Required");
-            }
-            void operator()(Parameter::Optional) const
-            {
-                out.append("Optional");
-            }
-            void operator()(Parameter::Defaulted const &value) const
-            {
-                std::ostringstream ss{std::move(out), std::ios::ate};
-                ss << "Defaulted with: ";
-                intersperse_quoted(value.defaultValue, " ", ss);
-                out = std::move(ss).str();
-                out.append(".");
-            }
-        };
-        std::visit(Visitor{indenter.append(out)}, parameter.type);
-        indenter.append(out.append("\n")).append("Constraints:\n");
-        indenter.withIndentation([&] (auto indenter)
-        {
-            auto const constraints = parameter.getConstraints();
-            for (auto const &constraint: constraints)
-                indenter.append(out).append("- ").append(constraint).push_back('\n');
+            path.push_back(item.name);
+            bool const dropped = item.kind != Item::Kind::command
+                && std::ranges::find(drop, path) != drop.end();
+            if (item.kind != Item::Kind::command)
+                path.pop_back();
+            if (!dropped)
+                out.insert(out.end(), item.elements.begin(), item.elements.end());
         });
-        indenter.appendAndIndentNewlines(parameter.getDocumentation(), out);
-    });
-}
-
-inline void document(Command const &command, Indenter indenter, std::string &out)
-{
-    indenter.append(out).append(command.name).append(":\n");
-
-    indenter.withIndentation([&] (auto indenter)
-    {
-        indenter.appendAndIndentNewlines(command.getSelfDocumentation(), out);
-
-        if (!command.getParameters().empty())
-        {
-            indenter.append(out).append("Parameters:\n");
-
-            for (auto const &parameter: command.getParameters())
-                document(parameter, indenter.next(), out);
-        }
-
-        if (!command.getSubCommands().empty())
-        {
-            indenter.append(out).append("Sub-Commands:\n");
-            for (auto const &subcommand: command.getSubCommands())
-                document(subcommand, indenter.next(), out);
-        }
-    });
-}
-
-inline std::string document(Command &command)
-{
-    std::string out;
-    document(command, Indenter{}, out);
-    return out;
-}
-
-}
+        return out;
+    }
+};
 
 }
 

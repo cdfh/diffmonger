@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <cstddef>
 #include <cassert>
-#include <limits>
 #include <optional>
 #include <stdexcept>
 
@@ -18,19 +17,22 @@ struct Node
     value_t value;
 
     auto operator<=>(Node const &) const = default;
-    //Node operator+(int64_t offset) const { return { value + offset }; }
-    Node advance(value_t const n) const
+
+    Node() : value(initial_value().value) {}
+    constexpr Node(Node const &other) = default;
+    explicit constexpr Node(value_t const value) : value(value)
     {
-        if (n > std::numeric_limits<value_t>::max() - value)
-            throw std::runtime_error("Node too big");
-        return { value + n };
+        // A runtime_error, not tree::check_node()'s invalid_argument: every node
+        // number from outside (an id, a name in snapshots/, node=) becomes a Node
+        // here, and one too large is not a bug in diffmonger (design.md §3.2).
+        if (value > tree::max_node)
+            throw std::runtime_error("Node overflow: node too big");
     }
+    constexpr Node &operator=(Node const &) = default;
 
     Node next() const
     {
-        if (value == std::numeric_limits<decltype(value)>::max())
-            throw std::runtime_error("Node too big");
-        return { value + 1 };
+        return Node{ value + 1 };
     }
 
     /**
@@ -38,11 +40,11 @@ struct Node
      * the root to the given node in decreasing order.
      */
     template <typename F>
-    void fenwick_path_exc_root_exc_root(F &&f) const
+    void fenwick_path_exc_root(F &&f) const
     {
         tree::fenwick_path_exc_root(
             value,
-            [&f] (size_t const node) { f(Node{node}); });
+            [&f] (uint64_t const node) { f(Node{node}); });
     }
 
     template <typename F>
@@ -50,7 +52,7 @@ struct Node
     {
         tree::fenwick_path_inc_root(
             value,
-            [&f] (size_t const node) { f(Node{node}); });
+            [&f] (uint64_t const node) { f(Node{node}); });
     }
 
     [[nodiscard]] Node fenwick_parent() const
@@ -77,7 +79,7 @@ struct Node
     template <typename F>
     void alive_after(F &&falive) const
     {
-        tree::alive_after(value, [&falive] (size_t const node) { falive(Node{node}); });
+        tree::alive_after(value, [&falive] (uint64_t const node) { falive(Node{node}); });
     }
 
     Node time_of_demise() const
@@ -88,14 +90,14 @@ struct Node
     template <typename F>
     void prune(F &&fprune) const
     {
-        tree::prune(value, [&fprune] (size_t const node) { fprune(Node{node}); });
+        tree::prune(value, [&fprune] (uint64_t const node) { fprune(Node{node}); });
     }
 
     /**
      * The initial node value.
      * This is the only node that has a full image stored for it; all others are diffs.
      */
-    static constexpr Node initial_value() { return { 0 }; }
+    static constexpr Node initial_value() { return Node{ 0 }; }
 };
 
 }

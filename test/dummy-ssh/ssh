@@ -1,0 +1,27 @@
+#!/bin/sh
+# A dummy ssh, for the tests: no network, no credentials, never installed.
+# A test puts this directory ahead on PATH.
+#
+# It drops ssh's options and the destination, and does with the rest what
+# ssh and sshd do between them: joins it with spaces into one string, and
+# gives that to the login shell, here sh, as sh -c <string>. Like ssh, it
+# reads options after the destination too. Unlike sshd, it runs the command
+# in its own environment and directory, and with every descriptor it was
+# given, so that a test's variables (FAKEZFS) reach the command.
+
+fail() { echo "dummy ssh: $1" >&2; exit 255; }    # 255: ssh's own failures
+
+# ssh's options, those that take a value followed by a colon (ssh.c).
+options=1246ab:c:e:fgi:kl:m:no:p:qstvxAB:CD:E:F:GI:J:KL:MNO:P:Q:R:S:TVw:W:XYy
+
+for what in destination command; do
+    OPTIND=1
+    while getopts "$options" option; do
+        [ "$option" != '?' ] || fail "bad option"
+    done
+    shift $(( OPTIND - 1 ))
+    [ $# -gt 0 ] || fail "no $what given"
+    [ "$what" = command ] || shift
+done
+
+exec sh -c "$*"
